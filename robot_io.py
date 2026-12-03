@@ -163,7 +163,39 @@ def controller(s, t):
     t is the time since the motors came on. Return the (left, right) wheel torque in N m;
     + rolls that wheel forward. Whatever you return is clipped to --torque-limit.
     """
-    return 0.0, 0.0
+    # Control loop time step (200 Hz)
+    dt = 0.005
+
+    # Read accelerometer and gyroscope
+    ax = s["acc"][0]
+    az = s["acc"][2]
+    pitch_rate = s["gyro"][1]
+
+    # Estimate tilt from gravity
+    accel_pitch = math.atan2(-ax, az)
+
+    # Initialize the pitch estimate on the first call
+    if not hasattr(controller, "pitch"):
+        controller.pitch = accel_pitch
+
+    # Complementary filter
+    alpha = 0.98
+
+    controller.pitch = (
+        alpha * (controller.pitch + pitch_rate * dt)
+        + (1 - alpha) * accel_pitch
+    )
+
+    # PD controller gains (initial experimental values)
+    Kp = 3.0
+    Kd = 0.1
+
+    # Calculate corrective torque
+    torque = Kp * controller.pitch + Kd * pitch_rate
+
+    # Both wheels receive the same torque for balancing
+    return torque, torque
+
 
 
 def wheel_test(s, t):
@@ -192,9 +224,16 @@ async def main(a):
     print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
     wheel0 = None
+    wheel_feedback = a.sim and a.wheel_feedback and not a.wheel_test
+    initial_pitch = None
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
     try:
         while a.read or k * DT < duration:
+            sim_time = k * DT
+            log_pitch = a.sim and sim_time < 1.0 and k % int(0.02 / DT) == 0
+            if a.sim:
+                # Match the sensor sample, which step() reads before advancing physics.
+                true_pitch = math.degrees(robot.sim.true_pitch())
             s = await robot.step(*tau, motors_on=not a.read)
             if s["fault"]:
                 print("stopping:", s["fault"]); break
@@ -202,13 +241,34 @@ async def main(a):
                 wheel0 = list(s["wheel_pos"])        # the moteus counts from power-up, not from 0
             s["wheel_pos"] = [p - p0 for p, p0 in zip(s["wheel_pos"], wheel0)]
             tilt = tilt_from_gravity(s["acc"])
-            if not a.read and not a.wheel_test and abs(tilt) > TILT_CUTOFF:
+            safety_tilt = true_pitch if a.sim else tilt
+            if not a.read and not a.wheel_test and abs(safety_tilt) > TILT_CUTOFF:
                 print("tilted past %.0f deg: motors off" % TILT_CUTOFF); break
             if not a.read:
                 lim = a.torque_limit
-                tau = tuple(max(-lim, min(lim, x)) for x in control(s, k * DT))
+                requested_torque = control(s, k * DT)
+                if wheel_feedback:
+                    if initial_pitch is None:
+                        initial_pitch = controller.pitch
+                    # Encoders measure wheel rotation relative to the body.
+                    position = WHEEL_R * (sum(s["wheel_pos"]) / 2 + controller.pitch - initial_pitch)
+                    velocity = WHEEL_R * (sum(s["wheel_vel"]) / 2 + s["gyro"][1])
+                    # Forward drift commands torque that first tips the body back.
+                    correction = 0.4 * position + 0.6 * velocity
+                    requested_torque = tuple(torque + correction for torque in requested_torque)
+                tau = tuple(max(-lim, min(lim, x)) for x in requested_torque)
             if a.sim and a.push and abs(k * DT - 3.0) < DT / 2:
                 robot.push(a.push); print("push %+.0f N" % a.push)
+            if log_pitch and hasattr(controller, "pitch"):
+                estimated_pitch = math.degrees(controller.pitch)
+                average_position = sum(s["wheel_pos"]) / 2
+                average_velocity = sum(s["wheel_vel"]) / 2
+                print(f"t={sim_time:.2f} s | TRUE PITCH: {true_pitch:+.2f} deg | "
+                      f"ESTIMATED PITCH: {estimated_pitch:+.2f} deg | "
+                      f"pitch rate={s['gyro'][1]:+.2f} rad/s | "
+                      f"avg wheel pos={average_position:+.3f} rad | "
+                      f"avg wheel vel={average_velocity:+.2f} rad/s | "
+                      f"torque L={tau[0]:+.3f} R={tau[1]:+.3f} N m")
             if k % int(0.2 / DT) == 0:
                 print("acc %s m/s2  gyro %s rad/s  wheels %+7.2f %+7.2f rad  %+6.1f %+6.1f rad/s  "
                       "tilt %+5.1f deg  torque %+.2f %+.2f  %s" % (
@@ -240,7 +300,11 @@ if __name__ == "__main__":
     ap.add_argument("--torque-limit", type=float, default=0.8, help="N m per wheel (motor peak ~1.7)")
     ap.add_argument("--push", type=float, default=0.0, help="with --sim: shove it with this many N at 3 s")
     ap.add_argument("--friction", type=float, default=0.6, help="with --sim: wheel-floor friction")
+    ap.add_argument("--wheel-feedback", action="store_true", help="with --sim: add experimental wheel feedback")
+    args = ap.parse_args()
+    if args.wheel_feedback and (not args.sim or args.read or args.wheel_test):
+        ap.error("--wheel-feedback requires --sim in balancing mode")
     try:
-        asyncio.run(main(ap.parse_args()))
+        asyncio.run(main(args))
     except KeyboardInterrupt:
         pass
