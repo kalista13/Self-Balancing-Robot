@@ -213,6 +213,19 @@ def tilt_from_gravity(acc):
     return math.degrees(math.atan2(-acc[0], acc[2]))
 
 
+def manual_test_rates(t):
+    """Return the forward speed (m/s) and left-positive yaw rate (rad/s)."""
+    # Each two-second pulse starts and ends at rest with zero acceleration.
+    if 2.0 <= t < 4.0:
+        return 0.20 * math.sin(math.pi * (t - 2.0) / 2.0) ** 2, 0.0
+    if 6.0 <= t < 8.0:
+        return -0.20 * math.sin(math.pi * (t - 6.0) / 2.0) ** 2, 0.0
+    if 10.0 <= t < 14.0:
+        direction = 1.0 if t < 12.0 else -1.0
+        return 0.0, direction * 0.65 * math.sin(math.pi * (t - 10.0) / 2.0) ** 2
+    return 0.0, 0.0
+
+
 # ---------------------------------------------------------------------------------------------
 async def main(a):
     robot = (SimRobot(a.torque_limit, a.view, friction=a.friction) if a.sim
@@ -220,12 +233,14 @@ async def main(a):
     control = wheel_test if a.wheel_test else controller
     if a.sim and a.wheel_test:
         robot.lift()
-    duration = 3.0 if a.wheel_test else a.duration
+    manual_test = a.sim and getattr(a, "manual_test", False)
+    duration = 16.0 if manual_test else (3.0 if a.wheel_test else a.duration)
     print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
     wheel0 = None
-    wheel_feedback = a.sim and a.wheel_feedback and not a.wheel_test
+    wheel_feedback = manual_test or (a.sim and a.wheel_feedback and not a.wheel_test)
     initial_pitch = None
+    position_target = 0.0
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
     try:
         while a.read or k * DT < duration:
@@ -253,9 +268,22 @@ async def main(a):
                     # Encoders measure wheel rotation relative to the body.
                     position = WHEEL_R * (sum(s["wheel_pos"]) / 2 + controller.pitch - initial_pitch)
                     velocity = WHEEL_R * (sum(s["wheel_vel"]) / 2 + s["gyro"][1])
-                    # Forward drift commands torque that first tips the body back.
-                    correction = 0.4 * position + 0.6 * velocity
-                    requested_torque = tuple(torque + correction for torque in requested_torque)
+                    if manual_test:
+                        velocity_target, yaw_rate_target = manual_test_rates(sim_time)
+                        # Integrate speed into the position target. At rest, hold that target.
+                        correction = 0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
+                        position_target += velocity_target * DT
+                        balance = max(-lim, min(lim, requested_torque[0] + correction))
+                        # Positive yaw means the right wheel drives harder. Give balance
+                        # priority by limiting steering to the torque both wheels have left.
+                        steering_limit = min(0.08, lim - abs(balance))
+                        steering = 0.07 * (yaw_rate_target - s["gyro"][2])
+                        steering = max(-steering_limit, min(steering_limit, steering))
+                        requested_torque = balance - steering, balance + steering
+                    else:
+                        # Forward drift commands torque that first tips the body back.
+                        correction = 0.4 * position + 0.6 * velocity
+                        requested_torque = tuple(torque + correction for torque in requested_torque)
                 tau = tuple(max(-lim, min(lim, x)) for x in requested_torque)
             if a.sim and a.push and abs(k * DT - 3.0) < DT / 2:
                 robot.push(a.push); print("push %+.0f N" % a.push)
@@ -301,7 +329,10 @@ if __name__ == "__main__":
     ap.add_argument("--push", type=float, default=0.0, help="with --sim: shove it with this many N at 3 s")
     ap.add_argument("--friction", type=float, default=0.6, help="with --sim: wheel-floor friction")
     ap.add_argument("--wheel-feedback", action="store_true", help="with --sim: add experimental wheel feedback")
+    ap.add_argument("--manual-test", action="store_true", help="with --sim: run the 16-second movement sequence")
     args = ap.parse_args()
+    if args.manual_test and (not args.sim or args.read or args.wheel_test or args.wheel_feedback):
+        ap.error("--manual-test requires --sim and a separate balancing run")
     if args.wheel_feedback and (not args.sim or args.read or args.wheel_test):
         ap.error("--wheel-feedback requires --sim in balancing mode")
     try:
