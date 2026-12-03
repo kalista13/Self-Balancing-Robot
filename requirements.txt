@@ -1,2 +1,4 @@
 mujoco>=3.2
 numpy
+opencv-python>=4.8
+pyobjc-framework-AVFoundation>=10; sys_platform == "darwin"

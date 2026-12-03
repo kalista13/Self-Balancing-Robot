@@ -244,6 +244,7 @@ class LiveMovement:
         self.socket.connect(("127.0.0.1", panel_port))
         self.socket.setblocking(False)
         self.command = b"release"
+        self.target = (0.0, 0.0)
         self.last_command = -math.inf
         self.speed = self.yaw_rate = 0.0
 
@@ -257,15 +258,25 @@ class LiveMovement:
                 break
             if packet in self.commands:
                 self.command = packet
+                self.target = self.commands[packet]
                 self.last_command = now
+                if packet == b"stop":
+                    self.speed = self.yaw_rate = 0.0
+            elif packet.startswith(b"track "):
+                try:
+                    speed, yaw_rate = map(float, packet.split()[1:])
+                except ValueError:
+                    continue
+                if math.isfinite(speed) and math.isfinite(yaw_rate):
+                    self.command = b"tracking"
+                    self.target = (max(-0.20, min(0.20, speed)), max(-0.65, min(0.65, yaw_rate)))
+                    self.last_command = now
         if now - self.last_command > 0.30:
             self.command = b"release"
-        speed, yaw_rate = self.commands[self.command]
-        if self.command == b"stop":
-            self.speed = self.yaw_rate = 0.0
-        else:
-            self.speed += max(-0.4 * DT, min(0.4 * DT, speed - self.speed))
-            self.yaw_rate += max(-1.4 * DT, min(1.4 * DT, yaw_rate - self.yaw_rate))
+            self.target = (0.0, 0.0)
+        speed, yaw_rate = self.target
+        self.speed += max(-0.4 * DT, min(0.4 * DT, speed - self.speed))
+        self.yaw_rate += max(-1.4 * DT, min(1.4 * DT, yaw_rate - self.yaw_rate))
         return self.speed, self.yaw_rate
 
     def report(self, pitch, speed, yaw_rate):
