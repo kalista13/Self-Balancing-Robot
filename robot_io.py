@@ -16,7 +16,7 @@ torques and returns the readings, already in the robot's own frame:
 Try your controller in --sim first. On the robot, start with a low --torque-limit, hold it
 upright when it starts, and keep a hand near it.
 """
-import argparse, asyncio, json, math, os, sys, time
+import argparse, asyncio, json, math, os, socket, sys, time
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -226,6 +226,56 @@ def manual_test_rates(t):
     return 0.0, 0.0
 
 
+class LiveMovement:
+    """A nonblocking localhost link to the control panel."""
+
+    commands = {
+        b"forward": (0.16, 0.0),
+        b"backward": (-0.16, 0.0),
+        b"left": (0.0, 0.55),
+        b"right": (0.0, -0.55),
+        b"release": (0.0, 0.0),
+        b"stop": (0.0, 0.0),
+    }
+
+    def __init__(self, panel_port):
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.connect(("127.0.0.1", panel_port))
+        self.socket.setblocking(False)
+        self.command = b"release"
+        self.last_command = -math.inf
+        self.speed = self.yaw_rate = 0.0
+
+    def rates(self):
+        now = time.monotonic()
+        # Bound the work even if the GUI sends more than one packet per cycle.
+        for _ in range(16):
+            try:
+                packet = self.socket.recv(32)
+            except (BlockingIOError, ConnectionRefusedError):
+                break
+            if packet in self.commands:
+                self.command = packet
+                self.last_command = now
+        if now - self.last_command > 0.30:
+            self.command = b"release"
+        speed, yaw_rate = self.commands[self.command]
+        if self.command == b"stop":
+            self.speed = self.yaw_rate = 0.0
+        else:
+            self.speed += max(-0.4 * DT, min(0.4 * DT, speed - self.speed))
+            self.yaw_rate += max(-1.4 * DT, min(1.4 * DT, yaw_rate - self.yaw_rate))
+        return self.speed, self.yaw_rate
+
+    def report(self, pitch, speed, yaw_rate):
+        packet = f"{self.command.decode()} {pitch:.2f} {speed:.3f} {yaw_rate:.3f}"
+        try:
+            self.socket.send(packet.encode())
+        except (BlockingIOError, ConnectionRefusedError):
+            pass
+
+
 # ---------------------------------------------------------------------------------------------
 async def main(a):
     robot = (SimRobot(a.torque_limit, a.view, friction=a.friction) if a.sim
@@ -234,18 +284,23 @@ async def main(a):
     if a.sim and a.wheel_test:
         robot.lift()
     manual_test = a.sim and getattr(a, "manual_test", False)
+    panel_port = getattr(a, "control_port", None) if a.sim else None
+    live = LiveMovement(panel_port) if panel_port is not None else None
     duration = 16.0 if manual_test else (3.0 if a.wheel_test else a.duration)
     print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
     wheel0 = None
-    wheel_feedback = manual_test or (a.sim and a.wheel_feedback and not a.wheel_test)
+    driving = manual_test or live is not None
+    wheel_feedback = driving or (a.sim and a.wheel_feedback and not a.wheel_test)
     initial_pitch = None
     position_target = 0.0
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
     try:
         while a.read or k * DT < duration:
             sim_time = k * DT
-            log_pitch = a.sim and sim_time < 1.0 and k % int(0.02 / DT) == 0
+            if live and robot.viewer is not None and not robot.viewer.is_running():
+                break
+            log_pitch = a.sim and not live and sim_time < 1.0 and k % int(0.02 / DT) == 0
             if a.sim:
                 # Match the sensor sample, which step() reads before advancing physics.
                 true_pitch = math.degrees(robot.sim.true_pitch())
@@ -268,8 +323,8 @@ async def main(a):
                     # Encoders measure wheel rotation relative to the body.
                     position = WHEEL_R * (sum(s["wheel_pos"]) / 2 + controller.pitch - initial_pitch)
                     velocity = WHEEL_R * (sum(s["wheel_vel"]) / 2 + s["gyro"][1])
-                    if manual_test:
-                        velocity_target, yaw_rate_target = manual_test_rates(sim_time)
+                    if driving:
+                        velocity_target, yaw_rate_target = live.rates() if live else manual_test_rates(sim_time)
                         # Integrate speed into the position target. At rest, hold that target.
                         correction = 0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
                         position_target += velocity_target * DT
@@ -280,6 +335,8 @@ async def main(a):
                         steering = 0.07 * (yaw_rate_target - s["gyro"][2])
                         steering = max(-steering_limit, min(steering_limit, steering))
                         requested_torque = balance - steering, balance + steering
+                        if live and k % 10 == 0:
+                            live.report(math.degrees(controller.pitch), velocity, s["gyro"][2])
                     else:
                         # Forward drift commands torque that first tips the body back.
                         correction = 0.4 * position + 0.6 * velocity
@@ -297,14 +354,14 @@ async def main(a):
                       f"avg wheel pos={average_position:+.3f} rad | "
                       f"avg wheel vel={average_velocity:+.2f} rad/s | "
                       f"torque L={tau[0]:+.3f} R={tau[1]:+.3f} N m")
-            if k % int(0.2 / DT) == 0:
+            if not live and k % int(0.2 / DT) == 0:
                 print("acc %s m/s2  gyro %s rad/s  wheels %+7.2f %+7.2f rad  %+6.1f %+6.1f rad/s  "
                       "tilt %+5.1f deg  torque %+.2f %+.2f  %s" % (
                           np.round(s["acc"], 2), np.round(s["gyro"], 2), *s["wheel_pos"], *s["wheel_vel"],
                           tilt, *tau, "%.1f V" % s["voltage"] if s["voltage"] else ""))
             k += 1
             # keep a fixed rate on the robot (the simulator runs as fast as it can, unless viewed)
-            if not a.sim or a.view:
+            if not a.sim or a.view or live:
                 t_next += DT
                 rest = t_next - time.perf_counter()
                 if rest > 0.0015:
@@ -314,6 +371,10 @@ async def main(a):
     except KeyboardInterrupt:
         pass
     finally:
+        if live:
+            live.socket.close()
+            if robot.viewer is not None:
+                robot.viewer.close()
         await robot.stop()
         print("motors off")
 
@@ -330,7 +391,13 @@ if __name__ == "__main__":
     ap.add_argument("--friction", type=float, default=0.6, help="with --sim: wheel-floor friction")
     ap.add_argument("--wheel-feedback", action="store_true", help="with --sim: add experimental wheel feedback")
     ap.add_argument("--manual-test", action="store_true", help="with --sim: run the 16-second movement sequence")
+    ap.add_argument("--control-port", type=int, help="with --sim: connect to the control panel's localhost port")
     args = ap.parse_args()
+    if args.control_port is not None and (
+        not 1 <= args.control_port <= 65535 or not args.sim or args.read or args.wheel_test
+        or args.wheel_feedback or args.manual_test
+    ):
+        ap.error("--control-port requires a valid UDP port and a separate --sim balancing run")
     if args.manual_test and (not args.sim or args.read or args.wheel_test or args.wheel_feedback):
         ap.error("--manual-test requires --sim and a separate balancing run")
     if args.wheel_feedback and (not args.sim or args.read or args.wheel_test):
