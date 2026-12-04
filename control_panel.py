@@ -24,7 +24,8 @@ def tracking_rates(target, desired_width=0.25):
 
 
 class CameraWorker:
-    def __init__(self):
+    def __init__(self, source=0):
+        self.source = source
         self.stop = threading.Event()
         self.latest = (None, None)
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -36,7 +37,7 @@ class CameraWorker:
     def run(self):
         try:
             from target_detector import camera_frames
-            camera_frames(self.stop, self.publish)
+            camera_frames(self.stop, self.publish, self.source)
         except ImportError:
             self.publish(None, "Camera dependencies missing. Install the project requirements.")
         except Exception as error:
@@ -175,12 +176,20 @@ class ControlPanel:
         for button in self.direction_buttons:
             button.configure(state="disabled" if visual else "normal")
         if visual:
+            if self.physical and self.camera is not None and not self.camera.thread.is_alive():
+                self.camera.stop.set()
             self.visual.grid()
         else:
-            if self.camera is not None:
+            if self.camera is not None and (not self.physical or not self.camera.thread.is_alive()):
                 self.camera.stop.set()
             self.visual.grid_remove()
             self.clear_preview()
+
+    def visual_rates(self, target):
+        if self.physical:
+            speed, yaw = tracking_rates(target, desired_width=0.75)
+            return max(-0.16, min(0.16, speed)), max(-0.55, min(0.55, yaw))
+        return tracking_rates(target)
 
     def arm_tracking(self):
         if self.mode.get() == "visual" and self.sim_address is not None:
@@ -194,7 +203,7 @@ class ControlPanel:
     def update_camera(self):
         if self.mode.get() == "visual":
             if self.camera is None or (self.camera.stop.is_set() and not self.camera.thread.is_alive()):
-                self.camera = CameraWorker()
+                self.camera = CameraWorker("http://192.168.4.1:8080/camera.mjpg" if self.physical else 0)
             frame, error = self.camera.latest if not self.camera.stop.is_set() else (None, None)
             fresh = frame is not None and time.monotonic() - frame[0] <= 0.25
             detected = fresh and frame[1]["detected"]
@@ -206,16 +215,19 @@ class ControlPanel:
                     self.preview_time = captured
             else:
                 self.clear_preview()
+            if self.physical and self.tracking and not fresh:
+                self.press("stop")
+
             self.target_status.set(error or ("Target: Detected" if detected else "Target: Not Detected"))
             self.start_tracking.configure(
                 text="Tracking enabled" if self.tracking else "Start Tracking",
-                state="disabled" if self.tracking or self.sim_address is None else "normal",
+                state="disabled" if self.tracking or self.sim_address is None or (self.physical and not detected) else "normal",
             )
             if self.tracking and self.sim_address is not None:
                 if detected:
                     # Smooth visual commands here; the simulator also limits acceleration.
                     self.track_rates = tuple(old + 0.35 * (new - old) for old, new in
-                                             zip(self.track_rates, tracking_rates(target)))
+                                             zip(self.track_rates, self.visual_rates(target)))
                     speed, yaw = self.track_rates
                     self.command = f"track {speed:.4f} {yaw:.4f}"
                 else:

@@ -53,7 +53,7 @@ def camera_authorized(stop, publish):
     return status == av.AVAuthorizationStatusAuthorized
 
 
-def camera_frames(stop, publish):
+def camera_frames(stop, publish, source=0):
     """Capture and process frames on a worker thread, publishing only the latest."""
     if not camera_authorized(stop, publish):
         if not stop.is_set():
@@ -61,7 +61,7 @@ def camera_frames(stop, publish):
         return
     if stop.is_set():
         return
-    camera = cv2.VideoCapture(0)
+    camera = cv2.VideoCapture(source)
     try:
         if not camera.isOpened():
             publish(None, "Camera unavailable. Check macOS Camera permissions.")
