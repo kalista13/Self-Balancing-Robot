@@ -16,7 +16,11 @@ Project: Two-Wheeled Self-Balancing Robot
 - [x] Forward and backward movement
 - [x] Left and right turning
 - [x] Physical manual control testing
-- [ ] Physical visual servoing
+- [x] Physical visual servoing (target approach demonstrated)
+- [x] Unified startup launcher
+- [x] Automatic laptop IP detection
+- [ ] GUI shutdown and indefinite balancing
+- [ ] GUI appearance improvements
 - [ ] Self-righting (stretch goal)
 - [ ] Final performance evaluation
 - [ ] Demonstration videos and final documentation
@@ -30,7 +34,7 @@ Project: Two-Wheeled Self-Balancing Robot
 - 115 mm PLA wheels
 - 36 V battery
 - Tennis balls acting as protective bumpers
-- Webcam for planned visual servoing
+- Logitech C270 USB webcam for physical visual servoing
 
 The Raspberry Pi side is considered the front of the robot.
 
@@ -58,6 +62,28 @@ Navigate to the team's project directory:
     cd ~/Self-Balancing-Robot
 
 Do not modify Justin's original project directories on the Pi.
+
+### Unified Startup (Recommended)
+
+Connect the laptop to BalanceBot Wi-Fi and run:
+
+    python run_physical.py
+
+This launches the GUI, connects through SSH, starts the
+webcam stream and starts the balancing controller.
+
+The laptop IP is automatically obtained from SSH_CLIENT.
+
+For camera-only testing without motors:
+
+    python run_physical.py --preview
+
+The controller currently runs for 60 seconds.
+Enter passwords when prompted.
+Ctrl+C in the terminal terminates the session.
+
+Windows operation has been physically tested.
+macOS compatibility changes are implemented but not tested.
 
 ### Stationary Balancing
 
@@ -200,6 +226,21 @@ manual movement tests.
 The communication timeout returns movement targets to zero
 if commands stop arriving.
 
+### Physical Visual Servoing
+
+- Logitech C270 webcam connected to the Raspberry Pi.
+- FFmpeg streams MJPEG video at 640x480 and 15 FPS.
+- Target detection runs on the laptop using OpenCV.
+- Existing green target detection is reused.
+- Physical desired target width increased from 25% to 75%.
+- Maximum physical tracking speed is 0.08 m/s.
+- Maximum physical tracking yaw rate is 0.33 rad/s.
+- Autonomous approach towards a green target demonstrated.
+- Stationary balancing, manual movement and visual tracking
+  verified with the automatic IP launcher.
+- Detailed turning, reverse tracking and target-loss tests
+  remain to be completed.
+
 ## 8. Known Limitations
 
 - Occasional wobbling during movement.
@@ -207,7 +248,11 @@ if commands stop arriving.
 - Bare PLA wheels may provide limited traction.
 - Automated physical movement sequence is untested.
 - Simulation compatibility has not been regression-tested.
-- Physical visual servoing is not yet tested.
+- Physical visual target approach works, but full tracking
+  evaluation is pending.
+- Controller currently has a 60-second duration limit.
+- Reliable GUI motor shutdown is not yet implemented.
+- macOS launcher compatibility has not been tested.
 - Quantitative performance measurements are still pending.
 - GUI connection currently assumes the Pi IP is 192.168.4.1.
 - The control-port help description still mentions simulation.
@@ -216,13 +261,17 @@ if commands stop arriving.
 
 ### Physical Visual Servoing
 
-Adapt and test the existing target detection and visual
-tracking implementation on the physical robot.
+Physical target detection and autonomous approach work.
+Complete directional alignment, reverse tracking and
+target-loss verification.
 
-Determine camera placement and camera feed handling.
-Verify target detection before enabling movement.
-Test forward/backward tracking and directional alignment.
-Ensure commanded movement stops when the target is lost.
+### GUI and Startup Improvements
+
+Implement a dedicated motor shutdown button.
+Verify GUI and terminal termination before enabling
+indefinite balancing.
+Improve GUI appearance without adding dependencies.
+Verify compatibility with macOS.
 
 Preserve the working balancing and manual control behaviour.
 
@@ -261,7 +310,9 @@ https://github.com/JustinValentine/balancebot312sim
 
 dde1a18 - Implement wireless manual control for physical balancing robot
 
-Both milestones were tested on the physical robot and
+d052c1a - Implement physical visual servoing and unified robot launcher
+
+These milestones were tested on the physical robot and
 successfully pushed to the team's main branch.
 
 ## 11. Development Workflow
@@ -296,4 +347,4 @@ of the team. Provide commands for the developer to execute.
 Do not modify Justin's original Raspberry Pi files.
 Work only in the team's dedicated project directory.
 
-Current next milestone: physical visual servoing.
+Current next milestone: reliable GUI shutdown and indefinite balancing.

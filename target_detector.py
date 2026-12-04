@@ -55,7 +55,7 @@ def camera_authorized(stop, publish):
 
 def camera_frames(stop, publish, source=0):
     """Capture and process frames on a worker thread, publishing only the latest."""
-    if not camera_authorized(stop, publish):
+    if isinstance(source, int) and not camera_authorized(stop, publish):
         if not stop.is_set():
             publish(None, "Camera permission denied. Check macOS Privacy & Security → Camera.")
         return
@@ -64,7 +64,7 @@ def camera_frames(stop, publish, source=0):
     camera = cv2.VideoCapture(source)
     try:
         if not camera.isOpened():
-            publish(None, "Camera unavailable. Check macOS Camera permissions.")
+            publish(None, "Camera unavailable. Check camera connection and permissions.")
             return
         detector = GreenTargetDetector()
         while not stop.is_set():

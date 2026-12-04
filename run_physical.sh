@@ -2,6 +2,15 @@
 
 cd "$(dirname "$0")"
 
+read -r control_host _ <<< "${SSH_CLIENT:-}"
+
+if [ -z "$control_host" ]; then
+    echo "Could not determine laptop IP"
+    exit 1
+fi
+
+echo "Laptop IP: $control_host"
+
 camera_loop() {
     camera_pid=""
     trap 'kill "$camera_pid" 2>/dev/null; wait "$camera_pid" 2>/dev/null; exit 0' TERM HUP
@@ -39,7 +48,7 @@ if [ "${1:-}" = "preview" ]; then
     wait "$stream_pid"
 else
     sudo python3 robot_io.py \
-        --control-host 192.168.4.44 \
+        --control-host "$control_host" \
         --control-port 5005 \
         --torque-limit 0.3 \
         --duration 60
