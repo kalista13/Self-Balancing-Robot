@@ -238,10 +238,10 @@ class LiveMovement:
         b"stop": (0.0, 0.0),
     }
 
-    def __init__(self, panel_port):
+    def __init__(self, panel_port, panel_host="127.0.0.1"):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.socket.bind(("127.0.0.1", 0))
-        self.socket.connect(("127.0.0.1", panel_port))
+        self.socket.bind(("0.0.0.0", 0))
+        self.socket.connect((panel_host, panel_port))
         self.socket.setblocking(False)
         self.command = b"release"
         self.target = (0.0, 0.0)
@@ -294,9 +294,9 @@ async def main(a):
     control = wheel_test if a.wheel_test else controller
     if a.sim and a.wheel_test:
         robot.lift()
-    manual_test = a.sim and getattr(a, "manual_test", False)
-    panel_port = getattr(a, "control_port", None) if a.sim else None
-    live = LiveMovement(panel_port) if panel_port is not None else None
+    manual_test = getattr(a, "manual_test", False)
+    panel_port = a.control_port
+    live = LiveMovement(panel_port, a.control_host) if panel_port is not None else None
     duration = 16.0 if manual_test else (3.0 if a.wheel_test else a.duration)
     print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
@@ -338,7 +338,7 @@ async def main(a):
 
         while a.read or k * DT < duration:
             sim_time = k * DT
-            if live and robot.viewer is not None and not robot.viewer.is_running():
+            if live and a.sim and robot.viewer is not None and not robot.viewer.is_running():
                 break
             log_pitch = a.sim and not live and sim_time < 1.0 and k % int(0.02 / DT) == 0
             if a.sim:
@@ -365,14 +365,20 @@ async def main(a):
                     velocity = WHEEL_R * (sum(s["wheel_vel"]) / 2 + s["gyro"][1])
                     if driving:
                         velocity_target, yaw_rate_target = live.rates() if live else manual_test_rates(sim_time)
+                        if live is not None and not a.sim:
+                            velocity_target *= 0.5
+                            yaw_rate_target *= 0.6
+                        if manual_test and not a.sim:
+                            velocity_target *= 0.5
+                            yaw_rate_target *= 0.5
                         # Integrate speed into the position target. At rest, hold that target.
                         correction = 0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
                         position_target += velocity_target * DT
                         balance = max(-lim, min(lim, requested_torque[0] + correction))
                         # Positive yaw means the right wheel drives harder. Give balance
                         # priority by limiting steering to the torque both wheels have left.
-                        steering_limit = min(0.08, lim - abs(balance))
-                        steering = 0.07 * (yaw_rate_target - s["gyro"][2])
+                        steering_limit = min(0.08 if a.sim else 0.10, lim - abs(balance))
+                        steering = (0.07 if a.sim else 0.267) * (yaw_rate_target - s["gyro"][2])
                         steering = max(-steering_limit, min(steering_limit, steering))
                         requested_torque = balance - steering, balance + steering
                         if live and k % 10 == 0:
@@ -413,7 +419,7 @@ async def main(a):
     finally:
         if live:
             live.socket.close()
-            if robot.viewer is not None:
+            if a.sim and robot.viewer is not None:
                 robot.viewer.close()
         await robot.stop()
         print("motors off")
@@ -430,16 +436,18 @@ if __name__ == "__main__":
     ap.add_argument("--push", type=float, default=0.0, help="with --sim: shove it with this many N at 3 s")
     ap.add_argument("--friction", type=float, default=0.6, help="with --sim: wheel-floor friction")
     ap.add_argument("--wheel-feedback", action="store_true", help="add experimental wheel feedback")
-    ap.add_argument("--manual-test", action="store_true", help="with --sim: run the 16-second movement sequence")
+    ap.add_argument("--manual-test", action="store_true", help="run the 16-second movement sequence")
     ap.add_argument("--control-port", type=int, help="with --sim: connect to the control panel's localhost port")
+    ap.add_argument("--control-host", default="127.0.0.1",
+                    help="IP address of the control panel")
     args = ap.parse_args()
     if args.control_port is not None and (
-        not 1 <= args.control_port <= 65535 or not args.sim or args.read or args.wheel_test
+        not 1 <= args.control_port <= 65535 or args.read or args.wheel_test
         or args.wheel_feedback or args.manual_test
     ):
-        ap.error("--control-port requires a valid UDP port and a separate --sim balancing run")
-    if args.manual_test and (not args.sim or args.read or args.wheel_test or args.wheel_feedback):
-        ap.error("--manual-test requires --sim and a separate balancing run")
+        ap.error("--control-port requires a valid UDP port and a separate balancing run")
+    if args.manual_test and (args.read or args.wheel_test or args.wheel_feedback):
+        ap.error("--manual-test requires a separate balancing run")
     if args.wheel_feedback and (args.read or args.wheel_test):
         ap.error("--wheel-feedback requires balancing mode")
     try:

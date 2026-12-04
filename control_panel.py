@@ -46,6 +46,7 @@ class CameraWorker:
 class ControlPanel:
     def __init__(self, root):
         self.root = root
+        self.physical = "--physical" in sys.argv
         self.command = "release"
         self.sim_address = None
         self.last_status = None
@@ -55,7 +56,7 @@ class ControlPanel:
         self.camera = None
         self.preview_time = None
         self.link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.link.bind(("127.0.0.1", 0))
+        self.link.bind(("0.0.0.0", 5005) if self.physical else ("127.0.0.1", 0))
         self.link.setblocking(False)
 
         root.title("BalanceBot Control — Manual & Visual")
@@ -116,6 +117,12 @@ class ControlPanel:
         root.update_idletasks()
         root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
         root.after(50, self.update_camera)
+
+        if self.physical:
+            self.simulator = None
+            self.status.set("Waiting for Raspberry Pi...")
+            self.refresh()
+            return
 
         interpreter = Path(sys.executable)
         viewer_python = interpreter.with_name("mjpython") if sys.platform == "darwin" else interpreter
@@ -223,7 +230,12 @@ class ControlPanel:
                 packet, address = self.link.recvfrom(128)
             except BlockingIOError:
                 break
-            command, pitch, speed, yaw = packet.decode().split()
+            if self.physical and address[0] != "192.168.4.1":
+                continue
+            try:
+                command, pitch, speed, yaw = packet.decode().split()
+            except ValueError:
+                continue
             self.sim_address = address
             self.last_status = time.monotonic()
             if command != "tracking":
@@ -240,7 +252,7 @@ class ControlPanel:
             self.speed.set(f"{speed} m/s")
             self.yaw.set(f"{yaw} rad/s")
 
-        if self.simulator.poll() is not None:
+        if self.simulator is not None and self.simulator.poll() is not None:
             self.status.set("Simulation ended")
             self.clear_status()
             return
@@ -248,7 +260,7 @@ class ControlPanel:
             self.status.set("Connection lost")
             self.clear_status()
         elif self.sim_address is not None:
-            self.status.set("Connected · MuJoCo running")
+            self.status.set("Connected to Raspberry Pi" if self.physical else "Connected · MuJoCo running")
             # Visual heartbeats are sent only after checking frame freshness.
             if not self.tracking:
                 self.send_command()
