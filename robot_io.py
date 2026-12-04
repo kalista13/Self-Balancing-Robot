@@ -302,11 +302,40 @@ async def main(a):
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
     wheel0 = None
     driving = manual_test or live is not None
-    wheel_feedback = driving or (a.sim and a.wheel_feedback and not a.wheel_test)
+    wheel_feedback = driving or (a.wheel_feedback and not a.wheel_test)
     initial_pitch = None
     position_target = 0.0
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
     try:
+        if not (a.sim or a.read or a.wheel_test):
+            print("Hold upright: waiting for stable tilt")
+            stable = 0
+            deadline = time.monotonic() + 10
+            while stable < 50:
+                if time.monotonic() > deadline:
+                    print("Startup failed: robot not stable")
+                    return
+
+                s = await robot.step(0.0, 0.0, motors_on=False)
+                tilt = tilt_from_gravity(s["acc"])
+
+                if s["fault"]:
+                    print(s["fault"])
+                    return
+
+                if (abs(tilt) < 2.0
+                        and abs(s["gyro"][1]) < 0.15
+                        and max(abs(v) for v in s["wheel_vel"]) < 0.5):
+                    stable += 1
+                else:
+                    stable = 0
+
+                await asyncio.sleep(DT)
+
+            controller.pitch = math.radians(tilt)
+            t0 = t_next = time.perf_counter()
+            print("Controller ready")
+
         while a.read or k * DT < duration:
             sim_time = k * DT
             if live and robot.viewer is not None and not robot.viewer.is_running():
@@ -400,7 +429,7 @@ if __name__ == "__main__":
     ap.add_argument("--torque-limit", type=float, default=0.8, help="N m per wheel (motor peak ~1.7)")
     ap.add_argument("--push", type=float, default=0.0, help="with --sim: shove it with this many N at 3 s")
     ap.add_argument("--friction", type=float, default=0.6, help="with --sim: wheel-floor friction")
-    ap.add_argument("--wheel-feedback", action="store_true", help="with --sim: add experimental wheel feedback")
+    ap.add_argument("--wheel-feedback", action="store_true", help="add experimental wheel feedback")
     ap.add_argument("--manual-test", action="store_true", help="with --sim: run the 16-second movement sequence")
     ap.add_argument("--control-port", type=int, help="with --sim: connect to the control panel's localhost port")
     args = ap.parse_args()
@@ -411,8 +440,8 @@ if __name__ == "__main__":
         ap.error("--control-port requires a valid UDP port and a separate --sim balancing run")
     if args.manual_test and (not args.sim or args.read or args.wheel_test or args.wheel_feedback):
         ap.error("--manual-test requires --sim and a separate balancing run")
-    if args.wheel_feedback and (not args.sim or args.read or args.wheel_test):
-        ap.error("--wheel-feedback requires --sim in balancing mode")
+    if args.wheel_feedback and (args.read or args.wheel_test):
+        ap.error("--wheel-feedback requires balancing mode")
     try:
         asyncio.run(main(args))
     except KeyboardInterrupt:
