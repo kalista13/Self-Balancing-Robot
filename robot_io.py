@@ -238,7 +238,9 @@ class LiveMovement:
         b"stop": (0.0, 0.0),
     }
 
-    def __init__(self, panel_port, panel_host="127.0.0.1"):
+    def __init__(self, panel_port, panel_host="127.0.0.1", allow_shutdown=False):
+        self.allow_shutdown = allow_shutdown
+        self.shutdown_requested = False
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.bind(("0.0.0.0", 0))
         self.socket.connect((panel_host, panel_port))
@@ -256,6 +258,11 @@ class LiveMovement:
                 packet = self.socket.recv(32)
             except (BlockingIOError, ConnectionRefusedError):
                 break
+            if packet == b"shutdown" and self.allow_shutdown:
+                self.shutdown_requested = True
+                self.target = (0.0, 0.0)
+                self.speed = self.yaw_rate = 0.0
+                return 0.0, 0.0
             if packet in self.commands:
                 self.command = packet
                 self.target = self.commands[packet]
@@ -296,7 +303,7 @@ async def main(a):
         robot.lift()
     manual_test = getattr(a, "manual_test", False)
     panel_port = a.control_port
-    live = LiveMovement(panel_port, a.control_host) if panel_port is not None else None
+    live = LiveMovement(panel_port, a.control_host, allow_shutdown=not a.sim) if panel_port is not None else None
     duration = 16.0 if manual_test else (3.0 if a.wheel_test else a.duration)
     print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
@@ -336,6 +343,7 @@ async def main(a):
             t0 = t_next = time.perf_counter()
             print("Controller ready")
 
+        live_started = time.monotonic()
         while a.read or k * DT < duration:
             sim_time = k * DT
             if live and a.sim and robot.viewer is not None and not robot.viewer.is_running():
@@ -365,6 +373,14 @@ async def main(a):
                     velocity = WHEEL_R * (sum(s["wheel_vel"]) / 2 + s["gyro"][1])
                     if driving:
                         velocity_target, yaw_rate_target = live.rates() if live else manual_test_rates(sim_time)
+                        if live and live.shutdown_requested:
+                            print("GUI shutdown requested")
+                            break
+
+                        if live and not a.sim:
+                            if time.monotonic() - max(live.last_command, live_started) > 1.0:
+                                print("GUI connection lost: shutting down")
+                                break
                         if live is not None and not a.sim:
                             velocity_target *= 0.5
                             yaw_rate_target *= 0.6

@@ -19,7 +19,7 @@ Project: Two-Wheeled Self-Balancing Robot
 - [x] Physical visual servoing (target approach demonstrated)
 - [x] Unified startup launcher
 - [x] Automatic laptop IP detection
-- [ ] GUI shutdown and indefinite balancing
+- [x] GUI shutdown and indefinite balancing
 - [ ] GUI appearance improvements
 - [ ] Self-righting (stretch goal)
 - [ ] Final performance evaluation
@@ -78,9 +78,19 @@ For camera-only testing without motors:
 
     python run_physical.py --preview
 
-The controller currently runs for 60 seconds.
+The unified launcher now runs the controller indefinitely
+using --duration inf.
+
 Enter passwords when prompted.
+Hold the robot upright until "Controller ready" appears.
+
+STOP stops commanded movement while maintaining balance.
+SHUT DOWN MOTORS terminates the balancing controller.
+Closing the GUI requests motor shutdown.
 Ctrl+C in the terminal terminates the session.
+
+Support the robot before shutting down its motors.
+Confirm "motors off" before handling the robot.
 
 Windows operation has been physically tested.
 macOS compatibility changes are implemented but not tested.
@@ -162,6 +172,9 @@ Physical steering torque cap      0.10 Nm
 Motor torque limit used in tests  0.30 Nm per motor
 Tilt safety cutoff                40 degrees
 Communication timeout             0.30 seconds
+Connection-loss shutdown          1.00 second
+Physical launcher duration        Indefinite
+Camera frame freshness limit      0.25 seconds
 Motor watchdog timeout            0.10 seconds
 
 The startup procedure requires approximately upright
@@ -241,6 +254,30 @@ if commands stop arriving.
 - Detailed turning, reverse tracking and target-loss tests
   remain to be completed.
 
+### Shutdown and Safety Conditions
+
+- Dedicated SHUT DOWN MOTORS button in both physical GUI modes.
+- STOP continues balancing but stops commanded movement.
+- GUI shutdown command exits the control loop and calls
+  the existing motor stop procedure.
+- Closing the physical GUI requests motor shutdown.
+- Ctrl+C provides terminal-based termination.
+- Missing commands for 0.30 seconds return movement
+  references to zero.
+- Missing commands for 1 second terminate the physical
+  live balancing controller.
+- Tilt exceeding 40 degrees triggers motor shutdown.
+- Motor faults and communication errors terminate control.
+- Motor watchdog timeout remains 0.10 seconds.
+- Motor torque limit remains 0.30 Nm per motor.
+- Missing visual targets return movement targets to zero.
+- Stale camera frames disarm physical visual tracking.
+- Unified launcher duration changed from 60 seconds to inf.
+
+GUI motor shutdown and indefinite operation were
+successfully tested on the physical robot.
+Detailed fault-condition testing remains part of evaluation.
+
 ## 8. Known Limitations
 
 - Occasional wobbling during movement.
@@ -250,8 +287,8 @@ if commands stop arriving.
 - Simulation compatibility has not been regression-tested.
 - Physical visual target approach works, but full tracking
   evaluation is pending.
-- Controller currently has a 60-second duration limit.
-- Reliable GUI motor shutdown is not yet implemented.
+- Indefinite operation is implemented, but extended
+  balancing duration and fault conditions still require evaluation.
 - macOS launcher compatibility has not been tested.
 - Quantitative performance measurements are still pending.
 - GUI connection currently assumes the Pi IP is 192.168.4.1.
@@ -267,10 +304,9 @@ target-loss verification.
 
 ### GUI and Startup Improvements
 
-Implement a dedicated motor shutdown button.
-Verify GUI and terminal termination before enabling
-indefinite balancing.
+GUI shutdown and indefinite balancing are implemented.
 Improve GUI appearance without adding dependencies.
+Complete safety-condition evaluation.
 Verify compatibility with macOS.
 
 Preserve the working balancing and manual control behaviour.
@@ -312,6 +348,8 @@ dde1a18 - Implement wireless manual control for physical balancing robot
 
 d052c1a - Implement physical visual servoing and unified robot launcher
 
+ef231bb - Improve launcher portability and document physical visual servoing
+
 These milestones were tested on the physical robot and
 successfully pushed to the team's main branch.
 
@@ -347,4 +385,4 @@ of the team. Provide commands for the developer to execute.
 Do not modify Justin's original Raspberry Pi files.
 Work only in the team's dedicated project directory.
 
-Current next milestone: reliable GUI shutdown and indefinite balancing.
+Current next milestone: GUI appearance improvements and final functionality verification.

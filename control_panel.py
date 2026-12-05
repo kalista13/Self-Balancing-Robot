@@ -49,6 +49,7 @@ class ControlPanel:
         self.root = root
         self.physical = "--physical" in sys.argv
         self.command = "release"
+        self.shutdown_requested = False
         self.sim_address = None
         self.last_status = None
         self.mode = tk.StringVar(value="manual")
@@ -106,6 +107,18 @@ class ControlPanel:
             tk.Label(panel, text=label).grid(row=row, column=0, columnspan=2, sticky="w", pady=3)
             tk.Label(panel, textvariable=value).grid(row=row, column=2, sticky="e")
 
+        if self.physical:
+            self.shutdown_button = tk.Button(
+                panel, text="SHUT DOWN MOTORS",
+                command=self.shutdown_motors,
+                fg="white", bg="#b91c1c",
+                font=("TkDefaultFont", 12, "bold")
+            )
+            self.shutdown_button.grid(
+                row=11, column=0, columnspan=3,
+                sticky="ew", pady=12
+            )
+
         self.visual = tk.Frame(panel)
         self.visual.grid(row=0, column=3, rowspan=11, padx=(20, 0), sticky="n")
         self.preview = tk.Label(self.visual)
@@ -144,14 +157,34 @@ class ControlPanel:
         if self.simulator is not None:
             self.refresh()
 
+    def shutdown_motors(self):
+        if self.sim_address is None:
+            self.status.set("Robot not connected")
+            return
+
+        self.shutdown_requested = True
+        self.tracking = False
+        self.track_rates = (0.0, 0.0)
+        self.shutdown_button.configure(
+            text="Shutdown requested...",
+            state="disabled"
+        )
+
+        self.send_command()
+
     def send_command(self):
         if self.sim_address is not None:
             try:
-                self.link.sendto(self.command.encode(), self.sim_address)
+                self.link.sendto(
+                    b"shutdown" if self.shutdown_requested else self.command.encode(),
+                    self.sim_address
+                )
             except (BlockingIOError, ConnectionRefusedError):
                 pass  # The simulator's timeout also covers missed packets.
 
     def press(self, command):
+        if self.shutdown_requested:
+            return
         if command == "stop":
             self.tracking = False
             self.track_rates = (0.0, 0.0)
@@ -192,6 +225,8 @@ class ControlPanel:
         return tracking_rates(target)
 
     def arm_tracking(self):
+        if self.shutdown_requested:
+            return
         if self.mode.get() == "visual" and self.sim_address is not None:
             self.tracking = True
 
@@ -288,7 +323,10 @@ class ControlPanel:
             value.set("—")
 
     def close(self):
-        self.press("stop")
+        if self.physical and self.sim_address is not None:
+            self.shutdown_motors()
+        else:
+            self.press("stop")
         if self.camera is not None:
             self.camera.stop.set()
         self.link.close()

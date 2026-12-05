@@ -51,5 +51,5 @@ else
         --control-host "$control_host" \
         --control-port 5005 \
         --torque-limit 0.3 \
-        --duration 60
+        --duration inf
 fi
