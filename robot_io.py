@@ -66,7 +66,7 @@ class RealRobot:
         try:
             # one SPI transaction: both CAN commands out, both replies and the IMU back.
             # If a moteus does not answer the cycle never returns, hence the timeout.
-            replies = await asyncio.wait_for(self.transport.cycle(cmds, request_attitude=True), 0.004)
+            replies = await asyncio.wait_for(self.transport.cycle(cmds, request_attitude=True), 0.010)  # was 4 ms: one slow Pi moment stopped the robot
         except asyncio.TimeoutError:
             raise RuntimeError("a moteus did not answer (powered? CAN cable? id/bus in robot.json?)")
 
@@ -509,6 +509,7 @@ async def main(a):
     initial_pitch = None
     position_target = 0.0
     previous_velocity_target = 0.0
+    settle_pending = False
     voice_holding = False
     exit_reason = "controller run ended"
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
@@ -569,7 +570,10 @@ async def main(a):
                 wheel0 = list(s["wheel_pos"])        # the moteus counts from power-up, not from 0
             s["wheel_pos"] = [p - p0 for p, p0 in zip(s["wheel_pos"], wheel0)]
             tilt = tilt_from_gravity(s["acc"])
-            safety_tilt = true_pitch if a.sim else tilt
+            # The raw accelerometer reads up to ~40 deg during hard starts and bumps while the robot
+            # is really within 5 deg (logs), so cut off on the gyro+accel pitch estimate instead.
+            safety_tilt = true_pitch if a.sim else (
+                math.degrees(controller.pitch) if hasattr(controller, "pitch") else tilt)
             if not a.read and not a.wheel_test and abs(safety_tilt) > TILT_CUTOFF:
                 exit_reason = "tilt cutoff"
                 print("tilted past %.0f deg: motors off" % TILT_CUTOFF); break
@@ -601,7 +605,7 @@ async def main(a):
                                 break
                         if live is not None and not a.sim:
                             # 3x top speed for manual, Xbox and visual; voice moves keep Kalista's original 0.5.
-                            velocity_target *= 0.5 if live.command == b"voice" else 1.5
+                            velocity_target *= 0.5 if live.command == b"voice" else 1.0
                             yaw_rate_target *= 0.6
                         if manual_test and not a.sim:
                             velocity_target *= 0.5
@@ -633,6 +637,14 @@ async def main(a):
                             position_target = move.limit_position_target(position_target + velocity_target * DT)
                         elif not voice_holding:
                             position_target += velocity_target * DT
+                        # Re-anchor after a drive: once the robot has stopped, hold it where it is.
+                        # Logs showed it resting up to 20 cm behind a stale target: it leaned 3 deg,
+                        # held 0.04 N m at rest, and every reverse started by fighting that gap.
+                        if velocity_target != 0.0:
+                            settle_pending = True
+                        elif settle_pending and move is None and not voice_holding and abs(velocity) < 0.02:
+                            position_target = position
+                            settle_pending = False
                         balance = max(-lim, min(lim, requested_torque[0] + correction))
                         # Positive yaw means the right wheel drives harder. Give balance
                         # priority by limiting steering to the torque both wheels have left.
