@@ -12,7 +12,7 @@ Mapping
   Right stick left/right   turn left / right, faster the further it is pushed
   LB (hold)                precision: half speed and half turn rate
   B                        STOP (keeps balancing, cancels visual tracking)
-  Y                        switch Manual Control <-> Visual Tracking
+  Y                        cycle Manual -> Visual -> Voice (when available) -> Manual
   A                        Start Tracking (Visual mode, when the target is detected)
   View + Menu, hold 1 s    SHUT DOWN MOTORS (physical robot only)
 
@@ -170,7 +170,9 @@ class GamepadDriver:
         if "Y" in pressed and not panel.shutdown_requested:
             self.wait_for_centre = True
             self.driving = False            # change_mode() below sends STOP
-            panel.mode.set("visual" if panel.mode.get() == "manual" else "manual")
+            order = ["manual", "visual"] + (["voice"] if getattr(panel, "voice_enabled", False) else [])
+            current = panel.mode.get()
+            panel.mode.set(order[(order.index(current) + 1) % len(order)] if current in order else "manual")
             panel.change_mode()
         if ("A" in pressed and panel.mode.get() == "visual"
                 and str(panel.start_tracking.cget("state")) == "normal"):
@@ -194,7 +196,9 @@ class GamepadDriver:
             if panel.shutdown_requested:
                 message = "Connected. Motors shut down."
             elif panel.mode.get() == "visual":
-                message = "Connected. Visual mode: A starts tracking, B stops, Y back to manual."
+                message = "Connected. Visual mode: A starts tracking, B stops, Y next mode."
+            elif panel.mode.get() == "voice":
+                message = "Connected. Voice mode: speak a command, B stops, Y back to manual."
             elif self.wait_for_centre and not self.driving:
                 message = "Connected. Let both sticks return to centre to drive."
             else:

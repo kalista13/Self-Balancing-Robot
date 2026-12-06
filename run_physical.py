@@ -82,6 +82,9 @@ def main():
                 remote_command += " preview"
             elif args.log:
                 remote_command += " log"
+            if not args.preview:
+                # Voice Control is always offered; the Pi enables it with the safe profile.
+                panel.extend(("--enable-voice", "--voice-hold-default=1.0"))
         gui = subprocess.Popen(panel, cwd=ROOT)
         return subprocess.call(["ssh", "-t", PI, remote_command])
     except KeyboardInterrupt:

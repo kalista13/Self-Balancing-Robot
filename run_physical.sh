@@ -54,7 +54,8 @@ fi
 if [ "${1:-}" = "preview" ]; then
     wait "$stream_pid"
 else
-    voice_option=()
+    # Voice is on by default with the safe profile (8 cm, 20 deg, 1 s hold).
+    voice_option=(--enable-physical-voice --voice-distance 0.08 --voice-angle 20 --voice-forward-hold 1.0)
     if [ "${1:-}" = "voice" ] || [ "${1:-}" = "voice-demo" ]; then
         voice_option=(--enable-physical-voice --voice-distance "${2:-0.08}" --voice-angle "${3:-20}"
                       --voice-forward-hold "${4:-1.0}")

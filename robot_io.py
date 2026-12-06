@@ -600,7 +600,8 @@ async def main(a):
                                 print("GUI connection lost: shutting down")
                                 break
                         if live is not None and not a.sim:
-                            velocity_target *= 1.5   # was 0.5: 3x top speed (0.24 m/s)
+                            # 3x top speed for manual, Xbox and visual; voice moves keep Kalista's original 0.5.
+                            velocity_target *= 0.5 if live.command == b"voice" else 1.5
                             yaw_rate_target *= 0.6
                         if manual_test and not a.sim:
                             velocity_target *= 0.5
