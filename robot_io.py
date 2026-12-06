@@ -195,7 +195,10 @@ def controller(s, t):
     Kd = 0.2    # was 0.1: more damping for the 4-5 Hz rocking seen while driving
 
     # Calculate corrective torque
-    torque = Kp * controller.pitch + Kd * pitch_rate
+    # pitch_trim_deg from robot.json (measured on this robot, never used until now): the IMU reads
+    # about +0.8 deg when the robot is truly balanced. Without it the controller pushed a constant
+    # ~0.045 N m forward, which helped forward driving and fought reverse.
+    torque = Kp * (controller.pitch + getattr(controller, "trim", 0.0)) + Kd * pitch_rate
 
     # Both wheels receive the same torque for balancing
     return torque, torque
@@ -491,6 +494,7 @@ async def main(a):
     robot = (SimRobot(a.torque_limit, a.view, friction=a.friction) if a.sim
              else RealRobot(a.torque_limit))
     control = wheel_test if a.wheel_test else controller
+    controller.trim = getattr(robot, "pitch_trim", 0.0)   # 0 in the simulator
     if a.sim and a.wheel_test:
         robot.lift()
     manual_test = getattr(a, "manual_test", False)
