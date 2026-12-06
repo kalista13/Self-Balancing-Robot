@@ -624,7 +624,9 @@ async def main(a):
                         # steady driving torque directly (velocity term). Zero when standing still.
                         target_accel = (velocity_target - previous_velocity_target) / DT
                         previous_velocity_target = velocity_target
-                        correction = (0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
+                        # Kx 0.4 -> 0.6, Kv 0.6 -> 0.8: follow the commanded speed more tightly (the 3x log
+                        # showed the robot falling up to 0.5 m behind its target, then coasting to catch up).
+                        correction = (0.6 * (position - position_target) + 0.8 * (velocity - velocity_target)
                                       + 0.5 * velocity_target - 0.2 * target_accel)
                         if move is not None:
                             position_target = move.limit_position_target(position_target + velocity_target * DT)
