@@ -61,18 +61,36 @@ def camera_frames(stop, publish, source=0):
         return
     if stop.is_set():
         return
-    camera = cv2.VideoCapture(source)
+    detector = GreenTargetDetector()
+    if isinstance(source, str):
+        while not stop.is_set():
+            error = read_camera(stop, publish, source, detector)
+            if stop.is_set():
+                return
+            publish(None, f"{error} Reconnecting to the Pi camera…")
+            stop.wait(1)
+    else:
+        error = read_camera(stop, publish, source, detector)
+        if error and not stop.is_set():
+            publish(None, error)
+
+
+def read_camera(stop, publish, source, detector):
+    if isinstance(source, str):
+        camera = cv2.VideoCapture(source, cv2.CAP_FFMPEG, [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 2000,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2000,
+        ])
+    else:
+        camera = cv2.VideoCapture(source)
     try:
         if not camera.isOpened():
-            publish(None, "Camera unavailable. Check camera connection and permissions.")
-            return
-        detector = GreenTargetDetector()
+            return "Camera unavailable."
         while not stop.is_set():
             ok, frame = camera.read()
             captured = time.monotonic()
             if not ok:
-                publish(None, "Camera stopped delivering frames. Switch modes to retry.")
-                return
+                return "Camera stopped delivering frames."
             height, width = frame.shape[:2]
             if width > 480:
                 frame = cv2.resize(frame, (480, round(480 * height / width)),

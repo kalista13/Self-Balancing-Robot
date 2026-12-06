@@ -47,9 +47,17 @@ echo "Camera streaming process started"
 if [ "${1:-}" = "preview" ]; then
     wait "$stream_pid"
 else
+    voice_option=()
+    if [ "${1:-}" = "voice" ] || [ "${1:-}" = "voice-demo" ]; then
+        voice_option=(--enable-physical-voice --voice-distance "${2:-0.08}" --voice-angle "${3:-20}"
+                      --voice-forward-hold "${4:-1.0}")
+        if [ "$1" = "voice-demo" ]; then
+            voice_option+=(--voice-demo)
+        fi
+    fi
     sudo python3 robot_io.py \
         --control-host "$control_host" \
         --control-port 5005 \
         --torque-limit 0.3 \
-        --duration inf
+        --duration inf "${voice_option[@]}"
 fi
