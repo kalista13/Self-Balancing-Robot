@@ -404,8 +404,17 @@ async def main(a):
                         # fall ~13 cm behind its target before it moves. Zero when standing still.
                         target_accel = (velocity_target - previous_velocity_target) / DT
                         previous_velocity_target = velocity_target
+                        start_assist = 0.0
+                        if velocity_target != 0.0:
+                            # Start assist (Fix 4), only while a move is commanded. The logs show starts
+                            # stalling for up to 4 s, then lurching to 3x speed as the robot catches up.
+                            # 1) Never let the target get more than 3 cm ahead or behind, so no wind-up.
+                            position_target = position - max(-0.03, min(0.03, position - position_target))
+                            # 2) A breakaway push in the commanded direction, fading out by half speed.
+                            fade = max(0.0, 1.0 - abs(velocity) / (0.5 * abs(velocity_target)))
+                            start_assist = math.copysign(0.04, velocity_target) * fade
                         correction = (0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
-                                      + 0.5 * velocity_target - 0.2 * target_accel)
+                                      + 0.5 * velocity_target - 0.2 * target_accel + start_assist)
                         position_target += velocity_target * DT
                         balance = max(-lim, min(lim, requested_torque[0] + correction))
                         # Positive yaw means the right wheel drives harder. Give balance
