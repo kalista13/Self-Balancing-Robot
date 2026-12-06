@@ -188,7 +188,7 @@ def controller(s, t):
 
     # PD controller gains (initial experimental values)
     Kp = 3.0
-    Kd = 0.1
+    Kd = 0.2    # was 0.1: more damping for the 4-5 Hz rocking seen while driving
 
     # Calculate corrective torque
     torque = Kp * controller.pitch + Kd * pitch_rate
@@ -409,7 +409,7 @@ async def main(a):
                         if a.sim:
                             steering = 0.07 * (yaw_rate_target - s["gyro"][2])
                         else:
-                            steering = 0.167 * yaw_rate_target + 0.10 * (yaw_rate_target - s["gyro"][2])
+                            steering = 0.07 * yaw_rate_target + 0.10 * (yaw_rate_target - s["gyro"][2])
                         steering = max(-steering_limit, min(steering_limit, steering))
                         requested_torque = balance - steering, balance + steering
                         if live and k % 10 == 0:
