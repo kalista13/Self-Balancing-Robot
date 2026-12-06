@@ -634,6 +634,11 @@ async def main(a):
                         # Positive yaw means the right wheel drives harder. Give balance
                         # priority by limiting steering to the torque both wheels have left.
                         steering_limit = min(0.08 if a.sim else 0.10, lim - abs(balance))
+                        if not a.sim:
+                            # Traction budget: steering may only add torque up to 0.15 N m per wheel in
+                            # total, so a fast reverse + turn can't overload the outer wheel and slip it.
+                            # Balance torque itself is never reduced.
+                            steering_limit = min(steering_limit, max(0.0, 0.15 - abs(balance)))
                         # Physical: lower gyro feedback gain (was 0.267) stops the ~16 Hz yaw buzz in the
                         # logs; a small feedforward keeps turns responsive.
                         if a.sim:
