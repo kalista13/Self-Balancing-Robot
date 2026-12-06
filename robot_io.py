@@ -17,6 +17,7 @@ Try your controller in --sim first. On the robot, start with a low --torque-limi
 upright when it starts, and keep a hand near it.
 """
 import argparse, asyncio, json, math, os, socket, sys, time
+from collections import deque
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -70,6 +71,7 @@ class RealRobot:
             raise RuntimeError("a moteus did not answer (powered? CAN cable? id/bus in robot.json?)")
 
         out = {"wheel_pos": [0.0, 0.0], "wheel_vel": [0.0, 0.0], "voltage": None, "fault": None}
+        wheel_seen = [False, False]
         Reg = self.moteus.Register
         for msg in replies:
             if msg.id == -1:                                   # the pi3hat IMU
@@ -80,6 +82,7 @@ class RealRobot:
                 continue
             for i, side in enumerate(("left", "right")):
                 if msg.id == self.r[side]["id"]:
+                    wheel_seen[i] = True
                     s = self.r[side]["sign"]
                     # moteus reports revolutions of the rotor relative to its stator, i.e. the
                     # wheel angle relative to the body (direct drive, no gearbox)
@@ -88,6 +91,7 @@ class RealRobot:
                     out["voltage"] = msg.values.get(Reg.VOLTAGE)
                     if msg.values.get(Reg.MODE) == 1:          # 1 = fault
                         out["fault"] = "%s wheel fault %s" % (side, msg.values.get(Reg.FAULT))
+        out["voice_odometry_valid"] = all(wheel_seen) and "gyro" in out
         return out
 
     async def stop(self):
@@ -226,8 +230,68 @@ def manual_test_rates(t):
     return 0.0, 0.0
 
 
+class VoiceTargetMove:
+    """One relative travel or turn target in the physical wheel/IMU frame."""
+
+    def __init__(self, action, distance, angle, sample, now, manual_hold=None):
+        self.action = action
+        self.manual_hold = manual_hold is not None
+        self.turn = action in (b"left", b"right")
+        self.direction = -1 if action in (b"backward", b"right") else 1
+        self.goal = angle if self.turn else distance
+        self.limit = 0.33 if self.turn else 0.08
+        self.tolerance = math.radians(4) if self.turn else 0.012
+        self.braking = 0.55 if self.turn else 0.16
+        self.origin_position, self.origin_heading, self.previous_yaw_rate, _ = sample
+        self.heading = 0.0
+        self.started_at = now
+        self.last_sample = now
+        self.last_odometry = sample
+        self.next_log = now
+        duration = manual_hold if self.manual_hold else min(8.0, 2.0 + 2 * self.goal / self.limit)
+        self.deadline = now + duration
+
+    def update(self, sample, now):
+        if now >= self.deadline:
+            return None, "manual hold expired" if self.manual_hold else "execution timeout"
+        if sample is None or now - self.last_sample > 0.05:
+            return None, "odometry unavailable"
+        position, encoder_heading, yaw_rate, velocity = sample
+        self.last_odometry = sample
+        self.heading += (yaw_rate + self.previous_yaw_rate) / 2 * (now - self.last_sample)
+        self.last_sample, self.previous_yaw_rate = now, yaw_rate
+        if self.manual_hold:
+            return LiveMovement.commands[self.action], None
+        if self.turn and abs(self.heading - (encoder_heading - self.origin_heading)) > math.radians(12):
+            return None, "gyro and encoder heading disagree"
+        progress = self.direction * (self.heading if self.turn else position - self.origin_position)
+        remaining = self.goal - progress
+        if remaining <= self.tolerance:
+            return None, "target reached"
+        rate = min(self.limit, math.sqrt(2 * self.braking * remaining))
+        if not self.turn:
+            # Account for the balance loop's response time and measured forward momentum.
+            approach_speed = max(0.0, self.direction * velocity)
+            stopping_distance = 0.40 * approach_speed + approach_speed**2 / (2 * self.braking)
+            # Keep some approach authority for the small moves, even while braking.
+            rate = min(rate, 2.0 * (remaining - min(0.4 * remaining, stopping_distance)))
+        rate *= self.direction
+        # Convert the physical rates back to the existing pre-scaling reference units.
+        return ((0.0, rate / 0.6) if self.turn else (rate / 0.5, 0.0)), None
+
+    @property
+    def position_goal(self):
+        return self.origin_position + (0.0 if self.turn else self.direction * self.goal)
+
+    def limit_position_target(self, target):
+        start, end = sorted((self.origin_position, self.position_goal))
+        return max(start, min(end, target))
+
+
 class LiveMovement:
-    """A nonblocking localhost link to the control panel."""
+    """A nonblocking link to the simulation or physical control panel."""
+
+    physical_voice_commands = (b"forward", b"backward", b"left", b"right")
 
     commands = {
         b"forward": (0.16, 0.0),
@@ -238,8 +302,27 @@ class LiveMovement:
         b"stop": (0.0, 0.0),
     }
 
-    def __init__(self, panel_port, panel_host="127.0.0.1", allow_shutdown=False):
+    def __init__(self, panel_port, panel_host="127.0.0.1", allow_shutdown=False,
+                 allow_voice=False, physical_voice=False, voice_distance=0.08, voice_angle=20.0,
+                 voice_forward_hold=1.0):
         self.allow_shutdown = allow_shutdown
+        self.voice_commands = {}
+        if allow_voice:
+            from voice_controller import MOVEMENT
+            self.voice_commands = {action.encode(): rates for action, rates in MOVEMENT.items()}
+        self.voice_deadline = math.inf
+        self.physical_voice = physical_voice
+        self.voice_distance = voice_distance
+        self.voice_angle = math.radians(voice_angle)
+        if not 0.25 <= voice_forward_hold <= 2.0:
+            raise ValueError("voice forward hold must be between 0.25 and 2 seconds")
+        self.voice_forward_hold = voice_forward_hold
+        self.physical_move = None
+        self.physical_action = None
+        self.voice_arrived = False
+        self.voice_ticket = int(time.monotonic() * 1000)
+        self.used_ticket = self.voice_ticket
+        self.issued_tickets = deque(maxlen=8)
         self.shutdown_requested = False
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.bind(("0.0.0.0", 0))
@@ -250,8 +333,10 @@ class LiveMovement:
         self.last_command = -math.inf
         self.speed = self.yaw_rate = 0.0
 
-    def rates(self):
+    def rates(self, odometry=None):
         now = time.monotonic()
+        self.voice_arrived = False
+        stopped = False
         # Bound the work even if the GUI sends more than one packet per cycle.
         for _ in range(16):
             try:
@@ -260,14 +345,24 @@ class LiveMovement:
                 break
             if packet == b"shutdown" and self.allow_shutdown:
                 self.shutdown_requested = True
+                self.end_physical_move("GUI motor shutdown", now, odometry)
                 self.target = (0.0, 0.0)
                 self.speed = self.yaw_rate = 0.0
                 return 0.0, 0.0
             if packet in self.commands:
+                if self.physical_voice and (packet != b"release" or self.command == b"voice"):
+                    self.used_ticket = self.voice_ticket
+                    reason = {
+                        b"stop": "STOP request",
+                        b"release": "panel released command",
+                    }.get(packet, "manual command replaced voice")
+                    self.end_physical_move(reason, now, odometry)
                 self.command = packet
+                self.voice_deadline = math.inf
                 self.target = self.commands[packet]
                 self.last_command = now
                 if packet == b"stop":
+                    stopped = True
                     self.speed = self.yaw_rate = 0.0
             elif packet.startswith(b"track "):
                 try:
@@ -275,19 +370,116 @@ class LiveMovement:
                 except ValueError:
                     continue
                 if math.isfinite(speed) and math.isfinite(yaw_rate):
+                    if self.physical_voice:
+                        self.used_ticket = self.voice_ticket
+                        self.end_physical_move("visual tracking replaced voice", now, odometry)
                     self.command = b"tracking"
+                    self.voice_deadline = math.inf
                     self.target = (max(-0.20, min(0.20, speed)), max(-0.65, min(0.65, yaw_rate)))
                     self.last_command = now
-        if now - self.last_command > 0.30:
+            elif self.voice_commands and packet.startswith(b"voice "):
+                try:
+                    _, action, expires = packet.split()
+                    deadline = float(expires)
+                except ValueError:
+                    continue
+                # Both simulation processes use the Mac's monotonic clock.
+                if action in self.voice_commands and now < deadline <= now + 1.0:
+                    self.command = b"voice"
+                    self.target = self.voice_commands[action]
+                    self.voice_deadline = deadline
+                    self.last_command = now
+            elif self.physical_voice and not stopped and packet.startswith(b"pv "):
+                self.accept_physical_voice(packet, now, odometry)
+        if now - self.last_command > 0.30 or now >= self.voice_deadline:
+            if self.physical_move is not None:
+                self.used_ticket = self.voice_ticket
+                self.end_physical_move("300 ms communication watchdog", now, odometry)
             self.command = b"release"
             self.target = (0.0, 0.0)
+        if self.physical_move is not None:
+            target, reason = self.physical_move.update(odometry, now)
+            if reason:
+                self.voice_arrived = reason == "target reached"
+                self.used_ticket = self.voice_ticket
+                self.end_physical_move(reason, now, odometry)
+                self.command = b"release"
+                self.target = (0.0, 0.0)
+            else:
+                self.target = target
         speed, yaw_rate = self.target
         self.speed += max(-0.4 * DT, min(0.4 * DT, speed - self.speed))
         self.yaw_rate += max(-1.4 * DT, min(1.4 * DT, yaw_rate - self.yaw_rate))
+        move = self.physical_move
+        if move is not None and not move.turn and now >= move.next_log:
+            self.log_voice_travel(now, odometry)
+            move.next_log = now + 0.25
         return self.speed, self.yaw_rate
+
+    def log_voice_travel(self, now, odometry, reason=None):
+        move = self.physical_move
+        position, _, _, measured_speed = odometry or move.last_odometry
+        sample_note = "" if odometry is not None else " (last valid sample)"
+        requested = f"requested={self.target[0] * 0.5:+.3f} m/s"
+        reference = f"ref={self.speed * 0.5:+.3f} m/s"
+        if reason:
+            reference = f"last {reference}"
+            requested = ""
+        goal = "manual hold" if move.manual_hold else f"{move.goal:.3f} m"
+        print(
+            f"Voice {self.physical_action.decode()}: goal={goal} "
+            f"estimated={position - move.origin_position:+.3f} m "
+            f"{requested + ' ' if requested else ''}{reference} measured={measured_speed:+.3f} m/s "
+            f"elapsed={now - move.started_at:.2f}/{move.deadline - move.started_at:.2f} s"
+            f"{sample_note}" + (f" stop={reason}" if reason else "")
+        )
+
+    def end_physical_move(self, reason, now, odometry=None):
+        move = self.physical_move
+        if move is not None and not move.turn:
+            self.log_voice_travel(now, odometry, reason)
+        elif move is not None:
+            print(f"Voice movement ended: {reason}")
+        self.physical_move = None
+
+    def accept_physical_voice(self, packet, now, odometry):
+        try:
+            _, action, raw_ticket, *settings = packet.split()
+            ticket = int(raw_ticket)
+            if action in (b"forward", b"backward"):
+                hold = float(settings[0]) if len(settings) == 1 else self.voice_forward_hold
+                if len(settings) > 1 or not 0.25 <= hold <= 5.0:
+                    return
+            elif settings:
+                return
+            else:
+                hold = None
+        except ValueError:
+            return
+        if action not in self.physical_voice_commands:
+            return
+        # A repeat is only a heartbeat for the same pulse. It cannot extend its deadline.
+        if ticket == self.used_ticket and self.physical_move is not None and action == self.physical_action:
+            if now < self.physical_move.deadline and now - self.last_command <= 0.30:
+                self.last_command = now
+            return
+        age = now - ticket / 1000
+        if (self.command != b"voice" and not (self.speed or self.yaw_rate) and odometry is not None
+                and ticket > self.used_ticket
+                and ticket in self.issued_tickets and 0 <= age <= 0.25):
+            self.used_ticket = ticket
+            self.command = b"voice"
+            self.physical_action = action
+            self.physical_move = VoiceTargetMove(action, self.voice_distance, self.voice_angle, odometry, now, hold)
+            self.voice_deadline = math.inf
+            self.last_command = now
 
     def report(self, pitch, speed, yaw_rate):
         packet = f"{self.command.decode()} {pitch:.2f} {speed:.3f} {yaw_rate:.3f}"
+        if self.physical_voice:
+            self.voice_ticket = int(time.monotonic() * 1000)
+            self.issued_tickets.append(self.voice_ticket)
+            packet += f" {self.voice_ticket}"
         try:
             self.socket.send(packet.encode())
         except (BlockingIOError, ConnectionRefusedError):
@@ -303,7 +495,11 @@ async def main(a):
         robot.lift()
     manual_test = getattr(a, "manual_test", False)
     panel_port = a.control_port
-    live = LiveMovement(panel_port, a.control_host, allow_shutdown=not a.sim) if panel_port is not None else None
+    live = LiveMovement(panel_port, a.control_host, allow_shutdown=not a.sim,
+                        allow_voice=a.sim, physical_voice=getattr(a, "enable_physical_voice", False)
+                        and not a.sim, voice_distance=getattr(a, "voice_distance", 0.08),
+                        voice_angle=getattr(a, "voice_angle", 20.0),
+                        voice_forward_hold=getattr(a, "voice_forward_hold", 1.0)) if panel_port is not None else None
     duration = 16.0 if manual_test else (3.0 if a.wheel_test else a.duration)
     print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
@@ -313,6 +509,8 @@ async def main(a):
     initial_pitch = None
     position_target = 0.0
     previous_velocity_target = 0.0
+    voice_holding = False
+    exit_reason = "controller run ended"
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
     # --log: one CSV row per control cycle. It only records; nothing feeds back into the controller.
     log_file = None
@@ -365,6 +563,7 @@ async def main(a):
                 true_pitch = math.degrees(robot.sim.true_pitch())
             s = await robot.step(*tau, motors_on=not a.read)
             if s["fault"]:
+                exit_reason = f"robot fault: {s['fault']}"
                 print("stopping:", s["fault"]); break
             if wheel0 is None:
                 wheel0 = list(s["wheel_pos"])        # the moteus counts from power-up, not from 0
@@ -372,6 +571,7 @@ async def main(a):
             tilt = tilt_from_gravity(s["acc"])
             safety_tilt = true_pitch if a.sim else tilt
             if not a.read and not a.wheel_test and abs(safety_tilt) > TILT_CUTOFF:
+                exit_reason = "tilt cutoff"
                 print("tilted past %.0f deg: motors off" % TILT_CUTOFF); break
             if not a.read:
                 lim = a.torque_limit
@@ -383,7 +583,14 @@ async def main(a):
                     position = WHEEL_R * (sum(s["wheel_pos"]) / 2 + controller.pitch - initial_pitch)
                     velocity = WHEEL_R * (sum(s["wheel_vel"]) / 2 + s["gyro"][1])
                     if driving:
-                        velocity_target, yaw_rate_target = live.rates() if live else manual_test_rates(sim_time)
+                        odometry = None
+                        previous_move = live.physical_move if live else None
+                        if live and live.physical_voice and s.get("voice_odometry_valid"):
+                            left, right = s["wheel_pos"]
+                            sample = (position, WHEEL_R * (right - left) / TRACK, s["gyro"][2], velocity)
+                            if all(map(math.isfinite, sample)):
+                                odometry = sample
+                        velocity_target, yaw_rate_target = live.rates(odometry) if live else manual_test_rates(sim_time)
                         if live and live.shutdown_requested:
                             print("GUI shutdown requested")
                             break
@@ -398,21 +605,37 @@ async def main(a):
                         if manual_test and not a.sim:
                             velocity_target *= 0.5
                             yaw_rate_target *= 0.5
+                        move = live.physical_move if live else None
+                        if move is not None and move.manual_hold:
+                            # Integrate the regular manual reference, without a voice position anchor.
+                            voice_holding = False
+                            move = None
+                        if previous_move is not None and previous_move.manual_hold:
+                            previous_move = None
+                        if move is not None and move is not previous_move:
+                            position_target = move.origin_position
+                            voice_holding = True
+                        elif previous_move is not None and move is None:
+                            position_target = previous_move.position_goal if live.voice_arrived else position
+                        if live and live.command not in (b"voice", b"release", b"stop"):
+                            voice_holding = False
                         # Integrate speed into the position target. At rest, hold that target.
                         # Feedforward: lean into a speed change straight away (accel term) and supply the
-                        # steady driving torque directly (velocity term), so the robot no longer has to
-                        # fall ~13 cm behind its target before it moves. Zero when standing still.
+                        # steady driving torque directly (velocity term). Zero when standing still.
                         target_accel = (velocity_target - previous_velocity_target) / DT
                         previous_velocity_target = velocity_target
                         correction = (0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
                                       + 0.5 * velocity_target - 0.2 * target_accel)
-                        position_target += velocity_target * DT
+                        if move is not None:
+                            position_target = move.limit_position_target(position_target + velocity_target * DT)
+                        elif not voice_holding:
+                            position_target += velocity_target * DT
                         balance = max(-lim, min(lim, requested_torque[0] + correction))
                         # Positive yaw means the right wheel drives harder. Give balance
                         # priority by limiting steering to the torque both wheels have left.
                         steering_limit = min(0.08 if a.sim else 0.10, lim - abs(balance))
-                        # Physical: feedforward gives a turn the same initial push as before, while
-                        # the lower gyro feedback gain (was 0.267) stops the ~16 Hz yaw buzz in the logs.
+                        # Physical: lower gyro feedback gain (was 0.267) stops the ~16 Hz yaw buzz in the
+                        # logs; a small feedforward keeps turns responsive.
                         if a.sim:
                             steering = 0.07 * (yaw_rate_target - s["gyro"][2])
                         else:
@@ -465,13 +688,18 @@ async def main(a):
                 while time.perf_counter() < t_next:  # so spin out the last millisecond
                     pass
     except KeyboardInterrupt:
-        pass
+        exit_reason = "controller interrupted"
+    except Exception as error:
+        exit_reason = f"controller error: {error}"
+        raise
     finally:
         if live:
             live.socket.close()
             if a.sim and robot.viewer is not None:
                 robot.viewer.close()
         await robot.stop()
+        if live and live.physical_move is not None:
+            live.end_physical_move(exit_reason, time.monotonic())
         print("motors off")
         if log_file is not None:
             log_file.close()
@@ -494,7 +722,20 @@ if __name__ == "__main__":
     ap.add_argument("--control-port", type=int, help="with --sim: connect to the control panel's localhost port")
     ap.add_argument("--control-host", default="127.0.0.1",
                     help="IP address of the control panel")
+    ap.add_argument("--enable-physical-voice", action="store_true",
+                    help="accept short physical voice pulses from the control panel")
+    ap.add_argument("--voice-distance", type=float, default=0.08, help="voice travel target in metres")
+    ap.add_argument("--voice-angle", type=float, default=20.0, help="voice turn target in degrees")
+    ap.add_argument("--voice-forward-hold", type=float, default=1.0, help="physical voice Forward hold in seconds")
+    ap.add_argument("--voice-demo", action="store_true", help="allow larger targets after physical validation")
     args = ap.parse_args()
+    if not 0.25 <= args.voice_forward_hold <= 2.0:
+        ap.error("--voice-forward-hold must be between 0.25 and 2 seconds")
+    if args.enable_physical_voice and (args.sim or args.control_port is None):
+        ap.error("--enable-physical-voice requires a physical control-panel connection")
+    max_distance, max_angle = (0.25, 60.0) if args.voice_demo else (0.08, 20.0)
+    if not (0.02 <= args.voice_distance <= max_distance and 5 <= args.voice_angle <= max_angle):
+        ap.error("voice target exceeds the selected profile or is too small")
     if args.control_port is not None and (
         not 1 <= args.control_port <= 65535 or args.read or args.wheel_test
         or args.wheel_feedback or args.manual_test

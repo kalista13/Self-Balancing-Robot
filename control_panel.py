@@ -9,6 +9,8 @@ import threading
 import time
 import tkinter as tk
 
+from voice_controller import MOVEMENT, PULSE_SECONDS, VoiceWorker, speech_command
+
 
 def tracking_rates(target, desired_width=0.25):
     """Use normalized image error and apparent width to set motion references."""
@@ -48,18 +50,29 @@ class ControlPanel:
     def __init__(self, root):
         self.root = root
         self.physical = "--physical" in sys.argv
+        self.voice_dry_run = self.physical and "--voice-dry-run" in sys.argv
+        self.voice_enabled = not self.physical or self.voice_dry_run or "--enable-voice" in sys.argv
+        self.voice_ticket = None
         self.command = "release"
         self.shutdown_requested = False
         self.sim_address = None
         self.last_status = None
+        self.gamepad = None
         self.mode = tk.StringVar(value="manual")
+        self.voice_worker = None
+        self.voice_deadline = None
+        self.voice_ack_deadline = None
+        self.voice_ready_at = 0.0
+        self.last_voice_action = None
         self.tracking = False
         self.track_rates = (0.0, 0.0)
         self.camera = None
         self.preview_time = None
-        self.link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.link.bind(("0.0.0.0", 5005) if self.physical else ("127.0.0.1", 0))
-        self.link.setblocking(False)
+        self.link = None
+        if not self.voice_dry_run:
+            self.link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.link.bind(("0.0.0.0", 5005) if self.physical else ("127.0.0.1", 0))
+            self.link.setblocking(False)
 
         root.title("BalanceBot Control — Manual & Visual")
         root.columnconfigure(0, weight=1)
@@ -69,7 +82,10 @@ class ControlPanel:
         # Use the same Tk widget family for the entire panel, including status text.
         modes = tk.LabelFrame(root, text="Control mode", padx=12, pady=8)
         modes.grid(row=1, column=0, sticky="ew", padx=20)
-        for column, (label, value) in enumerate((("Manual Control", "manual"), ("Visual Tracking", "visual"))):
+        choices = [("Manual Control", "manual"), ("Visual Tracking", "visual")]
+        if self.voice_enabled:
+            choices.append(("Voice Control", "voice"))
+        for column, (label, value) in enumerate(choices):
             tk.Radiobutton(modes, text=label, value=value, variable=self.mode,
                            command=self.change_mode, font=("TkDefaultFont", 14, "bold")).grid(
                 row=0, column=column, sticky="w", padx=(0, 12)
@@ -107,7 +123,7 @@ class ControlPanel:
             tk.Label(panel, text=label).grid(row=row, column=0, columnspan=2, sticky="w", pady=3)
             tk.Label(panel, textvariable=value).grid(row=row, column=2, sticky="e")
 
-        if self.physical:
+        if self.physical and not self.voice_dry_run:
             self.shutdown_button = tk.Button(
                 panel, text="SHUT DOWN MOTORS",
                 command=self.shutdown_motors,
@@ -128,19 +144,68 @@ class ControlPanel:
         self.start_tracking = tk.Button(self.visual, text="Start Tracking", command=self.arm_tracking)
         self.start_tracking.pack()
         self.visual.grid_remove()
-        try:
-            from gamepad_control import GamepadDriver
-            self.gamepad = GamepadDriver(self)
-        except Exception as error:  # no controller support: the GUI works as before
-            print(f"Xbox controller disabled: {error}", flush=True)
-            self.gamepad = None
+        if self.voice_enabled:
+            self.voice_panel = tk.LabelFrame(panel, text="Voice Control", padx=12, pady=8)
+            self.voice_panel.grid(row=0, column=3, rowspan=11, padx=(20, 0), sticky="n")
+            self.microphone = tk.StringVar(value="Paused")
+            self.last_phrase = tk.StringVar(value="—")
+            self.voice_command = tk.StringVar(value="Stopped")
+            self.voice_motion = tk.StringVar(value="Stopped")
+            for row, (label, value) in enumerate((
+                ("Microphone", self.microphone), ("Last phrase", self.last_phrase),
+                ("Accepted command", self.voice_command),
+                ("Movement", self.voice_motion),
+            )):
+                tk.Label(self.voice_panel, text=label).grid(row=row, column=0, sticky="nw", padx=(0, 8))
+                tk.Label(self.voice_panel, textvariable=value, wraplength=265, justify="left").grid(
+                    row=row, column=1, sticky="w"
+                )
+            tk.Button(self.voice_panel, text="Start Listening", command=self.start_listening).grid(
+                row=4, column=0, sticky="w", pady=(8, 0)
+            )
+            tk.Button(self.voice_panel, text="Stop Listening", command=lambda: self.press("stop")).grid(
+                row=4, column=1, sticky="w", pady=(8, 0)
+            )
+            if self.physical:
+                initial = next((arg.split("=", 1)[1] for arg in sys.argv
+                                if arg.startswith("--voice-hold-default=")), "1.0")
+                self.voice_hold = tk.StringVar(value=initial)
+                self.confirmed_short_holds = tk.BooleanVar(value=False)
+                tk.Label(self.voice_panel, text="Forward / Backward hold (s)").grid(row=5, column=0, sticky="w")
+                longer_holds = ("3.0", "4.0", "5.0")
+                options = sorted({initial, "0.5", "1.0", "1.5", "2.0", *longer_holds}, key=float)
+                hold_menu = tk.OptionMenu(self.voice_panel, self.voice_hold, *options)
+                hold_menu.grid(row=5, column=1, sticky="w")
+                def update_hold_options():
+                    verified = self.confirmed_short_holds.get()
+                    for option in longer_holds:
+                        hold_menu["menu"].entryconfigure(option, state="normal" if verified else "disabled")
+                    if not verified and self.voice_hold.get() in longer_holds:
+                        self.voice_hold.set("2.0")
+
+                update_hold_options()
+                tk.Checkbutton(self.voice_panel, text="Shorter physical holds tested successfully",
+                               variable=self.confirmed_short_holds, command=update_hold_options).grid(
+                    row=6, column=0, columnspan=2, sticky="w"
+                )
+            self.voice_panel.grid_remove()
+        if not self.voice_dry_run:
+            try:
+                from gamepad_control import GamepadDriver
+                self.gamepad = GamepadDriver(self)
+            except Exception as error:  # A missing controller must not prevent GUI startup.
+                print(f"Xbox controller disabled: {error}", flush=True)
         root.update_idletasks()
         root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
         root.after(50, self.update_camera)
 
         if self.physical:
             self.simulator = None
-            self.status.set("Waiting for Raspberry Pi...")
+            self.status.set("Voice dry run · no robot connection" if self.voice_dry_run
+                            else "Waiting for Raspberry Pi...")
+            if self.voice_dry_run:
+                self.mode.set("voice")
+                self.change_mode()
             self.refresh()
             return
 
@@ -169,6 +234,7 @@ class ControlPanel:
             return
 
         self.shutdown_requested = True
+        self.stop_listening()
         self.tracking = False
         self.track_rates = (0.0, 0.0)
         self.shutdown_button.configure(
@@ -179,7 +245,19 @@ class ControlPanel:
         self.send_command()
 
     def send_command(self):
-        if self.sim_address is not None:
+        if not self.shutdown_requested and self.command.startswith("pv ") and not self.physical_voice_ready():
+            print("Voice cancelled by panel: missing fresh Pi authorization", file=sys.stderr)
+            self.press("stop")
+            return
+        now = time.monotonic()
+        deadline_expired = self.voice_deadline is not None and now >= self.voice_deadline
+        ack_expired = self.voice_ack_deadline is not None and now >= self.voice_ack_deadline
+        if deadline_expired or ack_expired:
+            if self.command.startswith("pv "):
+                reason = "Pi did not acknowledge the request" if ack_expired else "panel backup deadline"
+                print(f"Voice cancelled by panel: {reason}", file=sys.stderr)
+            self.finish_voice_movement("release")
+        if self.link is not None and self.sim_address is not None:
             try:
                 self.link.sendto(
                     b"shutdown" if self.shutdown_requested else self.command.encode(),
@@ -192,6 +270,10 @@ class ControlPanel:
         if self.shutdown_requested:
             return
         if command == "stop":
+            if self.gamepad is not None:
+                self.gamepad.wait_for_centre = True
+                self.gamepad.driving = False
+            self.stop_listening()
             self.tracking = False
             self.track_rates = (0.0, 0.0)
         elif self.mode.get() != "manual" or self.sim_address is None:
@@ -210,10 +292,17 @@ class ControlPanel:
             self.send_command()
 
     def change_mode(self):
+        if not self.voice_enabled and self.mode.get() == "voice":
+            self.mode.set("manual")
         self.press("stop")
         visual = self.mode.get() == "visual"
         for button in self.direction_buttons:
-            button.configure(state="disabled" if visual else "normal")
+            button.configure(state="normal" if self.mode.get() == "manual" else "disabled")
+        if self.voice_enabled:
+            if self.mode.get() == "voice":
+                self.voice_panel.grid()
+            else:
+                self.voice_panel.grid_remove()
         if visual:
             if self.physical and self.camera is not None and not self.camera.thread.is_alive():
                 self.camera.stop.set()
@@ -223,6 +312,139 @@ class ControlPanel:
                 self.camera.stop.set()
             self.visual.grid_remove()
             self.clear_preview()
+
+    def start_listening(self):
+        if not self.voice_enabled or self.shutdown_requested or self.mode.get() != "voice":
+            return
+        if not self.voice_dry_run:
+            if self.sim_address is None:
+                self.microphone.set("Paused · waiting for robot connection")
+                return
+            if self.physical and self.voice_ticket is None:
+                self.microphone.set("Paused · Pi has not enabled voice")
+                return
+        if self.voice_worker is not None and self.voice_worker.thread.is_alive():
+            return
+        self.last_phrase.set("—")
+        self.microphone.set("Opening microphone…")
+        self.voice_ready_at = time.monotonic()
+        self.last_voice_action = None
+        self.voice_worker = VoiceWorker()
+
+    def physical_voice_ready(self):
+        return (self.physical and self.voice_enabled and not self.shutdown_requested
+                and self.mode.get() == "voice" and self.sim_address is not None
+                and self.voice_worker is not None and not self.voice_worker.stop.is_set()
+                and self.voice_ticket is not None and self.last_status is not None
+                and time.monotonic() - self.last_status <= 0.30)
+
+    def stop_listening(self):
+        if not self.voice_enabled:
+            return
+        if self.voice_worker is not None:
+            self.voice_worker.stop.set()
+            self.voice_worker.events.clear()
+        self.voice_deadline = None
+        self.voice_ack_deadline = None
+        self.voice_command.set("Stopped")
+        self.voice_motion.set("Stopped")
+        self.microphone.set("Paused")
+
+    def finish_voice_movement(self, command):
+        self.voice_deadline = None
+        self.voice_ack_deadline = None
+        self.voice_ready_at = time.monotonic()
+        self.voice_motion.set("Stopped")
+        self.command = command
+
+    def poll_voice(self):
+        worker = self.voice_worker
+        if not self.voice_enabled or self.mode.get() != "voice" or worker is None or worker.stop.is_set():
+            return
+        now = time.monotonic()
+        candidates = []
+        for _ in range(16):
+            try:
+                kind, value, recognized_at = worker.events.popleft()
+            except IndexError:
+                break
+            if kind == "error":
+                self.press("stop")
+                self.microphone.set(f"Error · {value}")
+                return
+            if kind == "status":
+                self.microphone.set(value)
+                continue
+            self.last_phrase.set(value)
+            action = speech_command(value)
+            if kind == "uncertain":
+                self.reject_voice(value, "low recognition confidence")
+            elif kind != "phrase":
+                self.reject_voice(value, "not a complete recognition result")
+            elif action is None:
+                self.reject_voice(value, "not a supported command")
+            elif not 0 <= now - recognized_at <= 0.30:
+                self.reject_voice(value, "recognition result expired")
+            else:
+                candidates.append((action, recognized_at))
+
+        # Process at most one action per poll. A stop supersedes movement in the batch.
+        if any(action == "pause listening" for action, _ in candidates):
+            self.press("stop")
+            self.voice_command.set("Pause Listening")
+        elif any(action == "stop" for action, _ in candidates):
+            self.last_voice_action = None
+            self.voice_command.set("Stop")
+            self.finish_voice_movement("stop")
+            self.send_command()
+        elif candidates:
+            action, recognized_at = candidates[-1]
+            if action in ("follow", "manual"):
+                self.mode.set("visual" if action == "follow" else "manual")
+                self.change_mode()
+            elif action in MOVEMENT and self.voice_dry_run:
+                self.voice_command.set(f"Would move: {action}")
+            else:
+                self.start_voice_movement(action, recognized_at)
+
+    @staticmethod
+    def reject_voice(phrase, reason):
+        print(f"Voice rejected {phrase!r}: {reason}", file=sys.stderr, flush=True)
+
+    def start_voice_movement(self, action, recognized_at):
+        if self.sim_address is None or (self.physical and not self.physical_voice_ready()):
+            self.reject_voice(action, "robot disconnected or voice authorization unavailable")
+            return
+        if self.physical and self.command == "stop":
+            self.reject_voice(action, "waiting for the Pi to acknowledge STOP")
+            return
+        if self.voice_deadline is not None or recognized_at < self.voice_ready_at:
+            self.reject_voice(action, "movement was busy; command was not queued")
+            return
+        if action == self.last_voice_action and recognized_at < self.voice_ready_at + 0.25:
+            self.reject_voice(action, "duplicate within cooldown")
+            return
+        hold = None
+        if self.physical and action in ("forward", "backward"):
+            hold = float(self.voice_hold.get())
+            if hold > 2.0 and not self.confirmed_short_holds.get():
+                self.reject_voice(action, "confirm shorter physical holds before using more than 2 seconds")
+                return
+        now = time.monotonic()
+        # The Pi owns the target and its deadline. The Mac bounds its heartbeat
+        # and stops sending if the Pi never acknowledges the move.
+        duration = (hold + 0.5 if hold is not None else 8.25) if self.physical else min(PULSE_SECONDS, 1.0)
+        self.voice_deadline = now + duration
+        self.voice_ack_deadline = now + 0.30 if self.physical else None
+        self.voice_ready_at = self.voice_deadline
+        self.last_voice_action = action
+        self.voice_command.set(action.title())
+        self.voice_motion.set("Active")
+        self.command = (f"pv {action} {self.voice_ticket}" if self.physical
+                        else f"voice {action} {self.voice_deadline:.4f}")
+        if hold is not None:
+            self.command += f" {hold:.3f}"
+        self.send_command()
 
     def visual_rates(self, target):
         if self.physical:
@@ -242,7 +464,7 @@ class ControlPanel:
         self.preview_time = None
 
     def update_camera(self):
-        if self.mode.get() == "visual":
+        if self.mode.get() == "visual" and not self.voice_dry_run:
             if self.camera is None or (self.camera.stop.is_set() and not self.camera.thread.is_alive()):
                 self.camera = CameraWorker("http://192.168.4.1:8080/camera.mjpg" if self.physical else 0)
             frame, error = self.camera.latest if not self.camera.stop.is_set() else (None, None)
@@ -278,6 +500,10 @@ class ControlPanel:
         self.root.after(50, self.update_camera)
 
     def refresh(self):
+        if self.voice_dry_run:
+            self.poll_voice()
+            self.root.after(50, self.refresh)
+            return
         while True:
             try:
                 packet, address = self.link.recvfrom(128)
@@ -286,12 +512,25 @@ class ControlPanel:
             if self.physical and address[0] != "192.168.4.1":
                 continue
             try:
-                command, pitch, speed, yaw = packet.decode().split()
+                fields = packet.decode().split()
+                command, pitch, speed, yaw = fields[:4]
+                self.voice_ticket = int(fields[4]) if self.physical and len(fields) == 5 else None
             except ValueError:
                 continue
             self.sim_address = address
             self.last_status = time.monotonic()
-            if command != "tracking":
+            if self.physical and self.command.startswith("pv "):
+                if command == "voice":
+                    self.voice_ack_deadline = None
+                elif self.voice_ack_deadline is None:
+                    self.finish_voice_movement("release")
+            if (self.physical and self.mode.get() == "voice" and command == "stop"
+                    and self.command == "stop" and self.voice_ticket is not None):
+                # Wait for the Pi to acknowledge STOP before using a new pulse ticket.
+                self.command = "release"
+            if command == "voice" and self.mode.get() == "voice" and self.voice_enabled:
+                self.movement.set(self.voice_command.get())
+            elif command != "tracking":
                 self.movement.set("Stopped" if command in ("stop", "release") else command.title())
             else:
                 speed_ref, yaw_ref = self.track_rates
@@ -310,17 +549,22 @@ class ControlPanel:
             self.clear_status()
             return
         if self.last_status is not None and time.monotonic() - self.last_status > 0.5:
+            if self.command.startswith("pv "):
+                print("Voice cancelled by panel: Pi telemetry lost", file=sys.stderr)
             self.status.set("Connection lost")
             self.clear_status()
         elif self.sim_address is not None:
             self.status.set("Connected to Raspberry Pi" if self.physical else "Connected · MuJoCo running")
             # Visual heartbeats are sent only after checking frame freshness.
             if not self.tracking:
-                self.send_command()
+                self.send_command()  # Also expires any voice pulse before polling new results.
+                self.poll_voice()
         self.root.after(50, self.refresh)
 
     def clear_status(self):
+        self.stop_listening()
         self.sim_address = None
+        self.voice_ticket = None
         self.command = "release"
         self.tracking = False
         self.track_rates = (0.0, 0.0)
@@ -335,7 +579,8 @@ class ControlPanel:
             self.press("stop")
         if self.camera is not None:
             self.camera.stop.set()
-        self.link.close()
+        if self.link is not None:
+            self.link.close()
         # Leave the viewer running so the robot can settle. Close it to end physics.
         self.root.destroy()
 

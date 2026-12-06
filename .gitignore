@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+/models/vosk-model-*/
+/models/vosk-model-*.zip
+
+.venv/
