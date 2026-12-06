@@ -312,6 +312,7 @@ async def main(a):
     wheel_feedback = driving or (a.wheel_feedback and not a.wheel_test)
     initial_pitch = None
     position_target = 0.0
+    previous_velocity_target = 0.0
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
     # --log: one CSV row per control cycle. It only records; nothing feeds back into the controller.
     log_file = None
@@ -398,7 +399,13 @@ async def main(a):
                             velocity_target *= 0.5
                             yaw_rate_target *= 0.5
                         # Integrate speed into the position target. At rest, hold that target.
-                        correction = 0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
+                        # Feedforward: lean into a speed change straight away (accel term) and supply the
+                        # steady driving torque directly (velocity term), so the robot no longer has to
+                        # fall ~13 cm behind its target before it moves. Zero when standing still.
+                        target_accel = (velocity_target - previous_velocity_target) / DT
+                        previous_velocity_target = velocity_target
+                        correction = (0.4 * (position - position_target) + 0.6 * (velocity - velocity_target)
+                                      + 0.5 * velocity_target - 0.2 * target_accel)
                         position_target += velocity_target * DT
                         balance = max(-lim, min(lim, requested_torque[0] + correction))
                         # Positive yaw means the right wheel drives harder. Give balance
