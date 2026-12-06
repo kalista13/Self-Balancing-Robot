@@ -9,7 +9,7 @@ gui = subprocess.Popen(
     cwd=root
 )
 
-mode = "preview" if "--preview" in sys.argv else ""
+mode = "preview" if "--preview" in sys.argv else ("log" if "--log" in sys.argv else "")
 
 try:
     subprocess.call([

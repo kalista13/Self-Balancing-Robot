@@ -44,6 +44,13 @@ trap 'exit 143' TERM HUP
 sleep 1
 echo "Camera streaming process started"
 
+log_args=()
+if [ "${1:-}" = "log" ]; then
+    mkdir -p logs
+    log_args=(--log "logs/run_$(date +%Y%m%d_%H%M%S).csv")
+    echo "Logging to ${log_args[1]}"
+fi
+
 if [ "${1:-}" = "preview" ]; then
     wait "$stream_pid"
 else
@@ -51,5 +58,6 @@ else
         --control-host "$control_host" \
         --control-port 5005 \
         --torque-limit 0.3 \
-        --duration inf
+        --duration inf \
+        "${log_args[@]}"
 fi

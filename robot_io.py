@@ -313,7 +313,17 @@ async def main(a):
     initial_pitch = None
     position_target = 0.0
     t0 = time.perf_counter(); t_next = t0; k = 0; tau = (0.0, 0.0)
+    # --log: one CSV row per control cycle. It only records; nothing feeds back into the controller.
+    log_file = None
+    log_last = None
+    velocity_target = yaw_rate_target = position = velocity = math.nan
     try:
+        if a.log and not a.read:
+            log_file = open(a.log, "w", buffering=1 << 16)
+            log_file.write("t,loop_dt_ms,command,pitch_deg,pitch_rate,yaw_rate,acc_x,acc_z,"
+                           "wheel_pos_L,wheel_pos_R,wheel_vel_L,wheel_vel_R,position,velocity,"
+                           "position_target,velocity_target,yaw_rate_target,tau_L,tau_R,voltage\n")
+            print("logging to", a.log)
         if not (a.sim or a.read or a.wheel_test):
             print("Hold upright: waiting for stable tilt")
             stable = 0
@@ -394,7 +404,12 @@ async def main(a):
                         # Positive yaw means the right wheel drives harder. Give balance
                         # priority by limiting steering to the torque both wheels have left.
                         steering_limit = min(0.08 if a.sim else 0.10, lim - abs(balance))
-                        steering = (0.07 if a.sim else 0.267) * (yaw_rate_target - s["gyro"][2])
+                        # Physical: feedforward gives a turn the same initial push as before, while
+                        # the lower gyro feedback gain (was 0.267) stops the ~16 Hz yaw buzz in the logs.
+                        if a.sim:
+                            steering = 0.07 * (yaw_rate_target - s["gyro"][2])
+                        else:
+                            steering = 0.167 * yaw_rate_target + 0.10 * (yaw_rate_target - s["gyro"][2])
                         steering = max(-steering_limit, min(steering_limit, steering))
                         requested_torque = balance - steering, balance + steering
                         if live and k % 10 == 0:
@@ -404,6 +419,18 @@ async def main(a):
                         correction = 0.4 * position + 0.6 * velocity
                         requested_torque = tuple(torque + correction for torque in requested_torque)
                 tau = tuple(max(-lim, min(lim, x)) for x in requested_torque)
+                if log_file is not None:
+                    now = time.perf_counter()
+                    loop_dt = (now - log_last) * 1000 if log_last is not None else math.nan
+                    log_last = now
+                    log_file.write("%.4f,%.2f,%s," % (now - t0, loop_dt, live.command.decode() if live else "")
+                                   + ",".join("%.5f" % x for x in (
+                                       math.degrees(getattr(controller, "pitch", math.nan)),
+                                       s["gyro"][1], s["gyro"][2], s["acc"][0], s["acc"][2],
+                                       *s["wheel_pos"], *s["wheel_vel"], position, velocity,
+                                       position_target, velocity_target, yaw_rate_target, *tau,
+                                       s["voltage"] if s["voltage"] is not None else math.nan))
+                                   + "\n")
             if a.sim and a.push and abs(k * DT - 3.0) < DT / 2:
                 robot.push(a.push); print("push %+.0f N" % a.push)
             if log_pitch and hasattr(controller, "pitch"):
@@ -439,6 +466,9 @@ async def main(a):
                 robot.viewer.close()
         await robot.stop()
         print("motors off")
+        if log_file is not None:
+            log_file.close()
+            print("log saved:", a.log)
 
 
 if __name__ == "__main__":
@@ -452,6 +482,7 @@ if __name__ == "__main__":
     ap.add_argument("--push", type=float, default=0.0, help="with --sim: shove it with this many N at 3 s")
     ap.add_argument("--friction", type=float, default=0.6, help="with --sim: wheel-floor friction")
     ap.add_argument("--wheel-feedback", action="store_true", help="add experimental wheel feedback")
+    ap.add_argument("--log", help="write every control cycle to this CSV file (off by default)")
     ap.add_argument("--manual-test", action="store_true", help="run the 16-second movement sequence")
     ap.add_argument("--control-port", type=int, help="with --sim: connect to the control panel's localhost port")
     ap.add_argument("--control-host", default="127.0.0.1",
