@@ -449,7 +449,13 @@ class ControlPanel:
     def visual_rates(self, target):
         if self.physical:
             speed, yaw = tracking_rates(target, desired_width=0.75)
-            return max(-0.16, min(0.16, speed)), max(-0.55, min(0.55, yaw))
+            # The robot scales driving speed by 1.5 (manual driving is 3x the original). Visual
+            # tracking is halved here so it approaches at 1.5x the original (max 0.12 m/s), and
+            # halved again on the final approach (target wider than 55% of the frame).
+            speed *= 0.5
+            if target["detected"] and target["width"] / target["frame_width"] > 0.55:
+                speed *= 0.5
+            return max(-0.08, min(0.08, speed)), max(-0.55, min(0.55, yaw))
         return tracking_rates(target)
 
     def arm_tracking(self):
