@@ -128,6 +128,12 @@ class ControlPanel:
         self.start_tracking = tk.Button(self.visual, text="Start Tracking", command=self.arm_tracking)
         self.start_tracking.pack()
         self.visual.grid_remove()
+        try:
+            from gamepad_control import GamepadDriver
+            self.gamepad = GamepadDriver(self)
+        except Exception as error:  # no controller support: the GUI works as before
+            print(f"Xbox controller disabled: {error}", flush=True)
+            self.gamepad = None
         root.update_idletasks()
         root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
         root.after(50, self.update_camera)
