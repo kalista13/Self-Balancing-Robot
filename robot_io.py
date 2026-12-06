@@ -600,7 +600,7 @@ async def main(a):
                                 print("GUI connection lost: shutting down")
                                 break
                         if live is not None and not a.sim:
-                            velocity_target *= 1.0   # was 0.5: 2x top speed (0.16 m/s)
+                            velocity_target *= 1.5   # was 0.5: 3x top speed (0.24 m/s)
                             yaw_rate_target *= 0.6
                         if manual_test and not a.sim:
                             velocity_target *= 0.5
