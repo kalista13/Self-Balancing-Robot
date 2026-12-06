@@ -17,6 +17,7 @@ Try your controller in --sim first. On the robot, start with a low --torque-limi
 upright when it starts, and keep a hand near it.
 """
 import argparse, asyncio, json, math, os, socket, sys, time
+from collections import deque
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -227,7 +228,13 @@ def manual_test_rates(t):
 
 
 class LiveMovement:
-    """A nonblocking localhost link to the control panel."""
+    """A nonblocking link to the simulation or physical control panel."""
+
+    # The physical loop applies its existing 0.5 speed and 0.6 yaw multipliers.
+    physical_voice_commands = {
+        b"forward": (0.12, 0.0), b"backward": (-0.12, 0.0),
+        b"left": (0.0, 0.30), b"right": (0.0, -0.30),
+    }
 
     commands = {
         b"forward": (0.16, 0.0),
@@ -238,8 +245,18 @@ class LiveMovement:
         b"stop": (0.0, 0.0),
     }
 
-    def __init__(self, panel_port, panel_host="127.0.0.1", allow_shutdown=False):
+    def __init__(self, panel_port, panel_host="127.0.0.1", allow_shutdown=False,
+                 allow_voice=False, physical_voice=False):
         self.allow_shutdown = allow_shutdown
+        self.voice_commands = {}
+        if allow_voice:
+            from voice_controller import MOVEMENT
+            self.voice_commands = {action.encode(): rates for action, rates in MOVEMENT.items()}
+        self.voice_deadline = math.inf
+        self.physical_voice = physical_voice
+        self.voice_ticket = int(time.monotonic() * 1000)
+        self.used_ticket = self.voice_ticket
+        self.issued_tickets = deque(maxlen=8)
         self.shutdown_requested = False
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.bind(("0.0.0.0", 0))
@@ -252,6 +269,7 @@ class LiveMovement:
 
     def rates(self):
         now = time.monotonic()
+        stopped = False
         # Bound the work even if the GUI sends more than one packet per cycle.
         for _ in range(16):
             try:
@@ -264,10 +282,14 @@ class LiveMovement:
                 self.speed = self.yaw_rate = 0.0
                 return 0.0, 0.0
             if packet in self.commands:
+                if self.physical_voice and (packet != b"release" or self.command == b"voice"):
+                    self.used_ticket = self.voice_ticket
                 self.command = packet
+                self.voice_deadline = math.inf
                 self.target = self.commands[packet]
                 self.last_command = now
                 if packet == b"stop":
+                    stopped = True
                     self.speed = self.yaw_rate = 0.0
             elif packet.startswith(b"track "):
                 try:
@@ -275,10 +297,27 @@ class LiveMovement:
                 except ValueError:
                     continue
                 if math.isfinite(speed) and math.isfinite(yaw_rate):
+                    if self.physical_voice:
+                        self.used_ticket = self.voice_ticket
                     self.command = b"tracking"
+                    self.voice_deadline = math.inf
                     self.target = (max(-0.20, min(0.20, speed)), max(-0.65, min(0.65, yaw_rate)))
                     self.last_command = now
-        if now - self.last_command > 0.30:
+            elif self.voice_commands and packet.startswith(b"voice "):
+                try:
+                    _, action, expires = packet.split()
+                    deadline = float(expires)
+                except ValueError:
+                    continue
+                # Both simulation processes use the Mac's monotonic clock.
+                if action in self.voice_commands and now < deadline <= now + 1.0:
+                    self.command = b"voice"
+                    self.target = self.voice_commands[action]
+                    self.voice_deadline = deadline
+                    self.last_command = now
+            elif self.physical_voice and not stopped and packet.startswith(b"pv "):
+                self.accept_physical_voice(packet, now)
+        if now - self.last_command > 0.30 or now >= self.voice_deadline:
             self.command = b"release"
             self.target = (0.0, 0.0)
         speed, yaw_rate = self.target
@@ -286,8 +325,35 @@ class LiveMovement:
         self.yaw_rate += max(-1.4 * DT, min(1.4 * DT, yaw_rate - self.yaw_rate))
         return self.speed, self.yaw_rate
 
+    def accept_physical_voice(self, packet, now):
+        try:
+            _, action, raw_ticket = packet.split()
+            ticket = int(raw_ticket)
+        except ValueError:
+            return
+        target = self.physical_voice_commands.get(action)
+        if target is None:
+            return
+        # A repeat is only a heartbeat for the same pulse. It cannot extend its deadline.
+        if ticket == self.used_ticket and self.command == b"voice" and target == self.target:
+            if now < self.voice_deadline and now - self.last_command <= 0.30:
+                self.last_command = now
+            return
+        age = now - ticket / 1000
+        if (self.command != b"voice" and ticket > self.used_ticket
+                and ticket in self.issued_tickets and 0 <= age <= 0.25):
+            self.used_ticket = ticket
+            self.command = b"voice"
+            self.target = target
+            self.voice_deadline = ticket / 1000 + 0.65
+            self.last_command = now
+
     def report(self, pitch, speed, yaw_rate):
         packet = f"{self.command.decode()} {pitch:.2f} {speed:.3f} {yaw_rate:.3f}"
+        if self.physical_voice:
+            self.voice_ticket = int(time.monotonic() * 1000)
+            self.issued_tickets.append(self.voice_ticket)
+            packet += f" {self.voice_ticket}"
         try:
             self.socket.send(packet.encode())
         except (BlockingIOError, ConnectionRefusedError):
@@ -303,7 +369,9 @@ async def main(a):
         robot.lift()
     manual_test = getattr(a, "manual_test", False)
     panel_port = a.control_port
-    live = LiveMovement(panel_port, a.control_host, allow_shutdown=not a.sim) if panel_port is not None else None
+    live = LiveMovement(panel_port, a.control_host, allow_shutdown=not a.sim,
+                        allow_voice=a.sim, physical_voice=getattr(a, "enable_physical_voice", False)
+                        and not a.sim) if panel_port is not None else None
     duration = 16.0 if manual_test else (3.0 if a.wheel_test else a.duration)
     print("motors off; printing the sensors (Ctrl-C to stop)" if a.read else
           "motors on for %.0f s (Ctrl-C to stop)" % duration)
@@ -456,7 +524,11 @@ if __name__ == "__main__":
     ap.add_argument("--control-port", type=int, help="with --sim: connect to the control panel's localhost port")
     ap.add_argument("--control-host", default="127.0.0.1",
                     help="IP address of the control panel")
+    ap.add_argument("--enable-physical-voice", action="store_true",
+                    help="accept short physical voice pulses from the control panel")
     args = ap.parse_args()
+    if args.enable_physical_voice and (args.sim or args.control_port is None):
+        ap.error("--enable-physical-voice requires a physical control-panel connection")
     if args.control_port is not None and (
         not 1 <= args.control_port <= 65535 or args.read or args.wheel_test
         or args.wheel_feedback or args.manual_test
